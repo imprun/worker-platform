@@ -53,10 +53,15 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kube := workerAppTestKubernetes(t, namespace, &unstructured.Unstructured{Object: map[string]any{
+	profileObject := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": workerResource.GroupVersion().String(), "kind": "WorkerProfile",
 		"metadata": map[string]any{"name": "arm", "namespace": namespace}, "spec": profileSpec,
-	}})
+	}}
+	booksProfile := profileObject.DeepCopy()
+	booksProfile.SetName("arm-books")
+	booksProfile.SetUID("books-profile-uid")
+	booksProfile.SetGeneration(1)
+	kube := workerAppTestKubernetes(t, namespace, profileObject, booksProfile)
 	service, err := NewService(ctx, pool, kube, func(_ context.Context, _ ProjectScope, id string) (DevelopmentTarget, error) {
 		return DevelopmentTarget{
 			Namespace: namespace, ApprovedProfiles: []string{"arm"},
@@ -71,18 +76,26 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := service.ConfigureDevelopmentPools(namespace, []DevelopmentPool{
+		{OrganizationID: organization, ID: "books", DisplayName: "Books pool", Profile: "arm-books"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := pool.Exec(cleanup, "DELETE FROM worker_apps WHERE organization_id = $1", organization); err != nil {
 			t.Error("테스트 등록 데이터 정리 실패")
 		}
+		if _, err := pool.Exec(cleanup, "DELETE FROM worker_pool_assignments WHERE organization_id = $1", organization); err != nil {
+			t.Error("테스트 할당 데이터 정리 실패")
+		}
 	})
 	var server *httptest.Server
 	var deletionResult atomic.Int32
 	var lastDeletionRequest atomic.Value
 	lastDeletionRequest.Store("")
-	handler := Handler(func(r *http.Request, project string, write bool) (ProjectScope, error) {
+	access := func(r *http.Request, project string, write bool) (ProjectScope, error) {
 		switch r.Header.Get("X-Test-Role") {
 		case "read":
 			if write {
@@ -93,7 +106,8 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 			return ProjectScope{}, ErrUnauthorized
 		}
 		return ProjectScope{OrganizationID: organization, ProjectID: project}, nil
-	}, service, func(r *http.Request, scope ProjectScope, appID, requestID string) error {
+	}
+	handler := Handler(access, service, func(r *http.Request, scope ProjectScope, appID, requestID string) error {
 		lastDeletionRequest.Store(requestID)
 		targetPath := "/projects/" + scope.ProjectID + "/worker-apps/" + appID + "/environments/development/target"
 		query, err := http.NewRequestWithContext(r.Context(), http.MethodGet, server.URL+targetPath, nil)
@@ -122,6 +136,12 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 			return ErrAppInUse
 		}
 	})
+	RegisterPoolRoutes(handler, access, func(r *http.Request, project string, _ bool) (ProjectScope, error) {
+		if r.Header.Get("X-Test-Role") != "admin" {
+			return ProjectScope{}, ErrForbidden
+		}
+		return ProjectScope{OrganizationID: organization, ProjectID: project}, nil
+	}, service)
 	server = httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	request := func(method, path, role, body string) *httptest.ResponseRecorder {
@@ -149,6 +169,63 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 		}
 	}
 	const collection = "/projects/first/worker-apps"
+	t.Run("개발 풀 할당은 프로젝트와 프로필 버전에 고정된다", func(t *testing.T) {
+		const choices = "/projects/first/worker-pool-assignments"
+		const secondChoices = "/projects/second/worker-pool-assignments"
+		const books = `{"name":"Books","profile":"arm-books","package":{"sample":"echo"}}`
+		check(request("POST", collection, "write", books), http.StatusBadRequest)
+		check(request("PUT", choices+"/books", "write", ""), http.StatusForbidden)
+		check(request("PUT", choices+"/books?environment=production", "admin", ""), http.StatusBadRequest)
+		allocation := request("PUT", choices+"/books", "admin", "")
+		check(allocation, http.StatusOK)
+		var choice PoolChoice
+		if err := json.Unmarshal(allocation.Body.Bytes(), &choice); err != nil || choice.AssignmentID == "" {
+			t.Fatalf("할당 ID가 필요합니다: %v", err)
+		}
+		duplicate := request("PUT", choices+"/books", "admin", "")
+		check(duplicate, http.StatusOK)
+		if duplicate.Body.String() != allocation.Body.String() {
+			t.Fatal("같은 프로젝트의 중복 할당은 기존 ID를 반환해야 합니다")
+		}
+		unassigned := request("GET", secondChoices, "read", "")
+		check(unassigned, http.StatusOK)
+		if strings.TrimSpace(unassigned.Body.String()) != "[]" {
+			t.Fatal("다른 프로젝트의 할당이 목록에 노출됐습니다")
+		}
+		appResponse := request("POST", "/projects/second/worker-apps", "write", `{"name":"Unrelated","profile":"arm","package":{"sample":"echo"}}`)
+		check(appResponse, http.StatusCreated)
+		var app App
+		if err := json.Unmarshal(appResponse.Body.Bytes(), &app); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(DeployRequest{PoolAssignment: choice.AssignmentID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(request("PUT", "/projects/second/worker-apps/"+app.ID+"/environments/development", "write", string(payload)), http.StatusNotFound)
+		result := request("POST", collection, "write", books)
+		check(result, http.StatusCreated)
+		if err := json.Unmarshal(result.Body.Bytes(), &app); err != nil {
+			t.Fatal(err)
+		}
+		path := collection + "/" + app.ID + "/environments/development"
+		check(request("PUT", path, "write", string(payload)), http.StatusAccepted)
+		resource := workerResource
+		resource.Resource = "workerprofiles"
+		profiles := kube.Resource(resource).Namespace(namespace)
+		changed, err := profiles.Get(ctx, "arm-books", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed.SetGeneration(changed.GetGeneration() + 1)
+		if err := unstructured.SetNestedField(changed.Object, "96Mi", "spec", "memory"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := profiles.Update(ctx, changed, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		check(request("PUT", path, "write", string(payload)), http.StatusConflict)
+	})
 	const registration = `{"name":"Echo","profile":"arm","package":{"sample":"echo"}}`
 	check(request("POST", collection, "read", registration), http.StatusForbidden)
 	check(request("GET", collection, "", ""), http.StatusUnauthorized)
@@ -321,11 +398,15 @@ func TestWorkerAppPostgresHTTP(t *testing.T) {
 }
 
 // workerAppTestKubernetes는 루프백 주소의 전용 API 서버에서만 실제 리소스를 만든다.
-func workerAppTestKubernetes(t *testing.T, namespace string, profile *unstructured.Unstructured) dynamic.Interface {
+func workerAppTestKubernetes(t *testing.T, namespace string, profiles ...*unstructured.Unstructured) dynamic.Interface {
 	t.Helper()
 	path := os.Getenv("WORKER_APP_TEST_KUBE_FILE")
 	if path == "" {
-		return fake.NewSimpleDynamicClient(runtime.NewScheme(), profile)
+		var objects []runtime.Object
+		for _, profile := range profiles {
+			objects = append(objects, profile)
+		}
+		return fake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
 	}
 	var settings struct {
 		Host     string
@@ -365,8 +446,13 @@ func workerAppTestKubernetes(t *testing.T, namespace string, profile *unstructur
 	})
 	profileResource := workerResource
 	profileResource.Resource = "workerprofiles"
-	if _, err := client.Resource(profileResource).Namespace(namespace).Create(t.Context(), profile, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	for _, profile := range profiles {
+		profile = profile.DeepCopy()
+		profile.SetUID("")
+		profile.SetGeneration(0)
+		if _, err := client.Resource(profileResource).Namespace(namespace).Create(t.Context(), profile, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return client
 }

@@ -26,9 +26,11 @@ var schemaSQL string
 type TargetResolver func(context.Context, ProjectScope, string) (DevelopmentTarget, error)
 
 type Service struct {
-	db     *pgxpool.Pool
-	kube   dynamic.Interface
-	target TargetResolver
+	db            *pgxpool.Pool
+	kube          dynamic.Interface
+	target        TargetResolver
+	poolNamespace string
+	poolCatalog   map[string][]DevelopmentPool
 }
 
 func NewService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver) (*Service, error) {
@@ -69,7 +71,11 @@ func (s *Service) Register(ctx context.Context, scope ProjectScope, input Regist
 		}
 		id = fmt.Sprintf("app-%x", generation[:])
 	}
-	target, profile, err := s.resolveProfile(ctx, scope, id, input.Profile)
+	target, err := s.target(ctx, scope, id)
+	if err != nil {
+		return App{}, err
+	}
+	target, profile, err := s.resolveProfile(ctx, s.db, scope, target, input.Profile, "")
 	if err != nil {
 		return App{}, err
 	}
@@ -131,7 +137,22 @@ func (s *Service) Deploy(ctx context.Context, scope ProjectScope, id string, req
 		if app.DeletionRequested {
 			return ErrDeletionPending
 		}
-		resolved, profile, err := s.resolveProfile(ctx, scope, id, app.Profile)
+		resolved, err := s.target(ctx, scope, id)
+		if err != nil {
+			return err
+		}
+		profileName := app.Profile
+		if request.PoolAssignment == "" && len(s.poolCatalog[scope.OrganizationID]) != 0 {
+			currentProfile, pin, err := resolved.currentProfile(ctx, s.kube, scope, id)
+			if err != nil {
+				return err
+			}
+			if currentProfile != "" {
+				profileName = currentProfile
+				resolved.profilePin = pin
+			}
+		}
+		resolved, profile, err := s.resolveProfile(ctx, tx, scope, resolved, profileName, request.PoolAssignment)
 		if err != nil {
 			return err
 		}
@@ -168,34 +189,57 @@ func scanApp(row pgx.Row) (App, error) {
 	return app, err
 }
 
-func (s *Service) resolveProfile(ctx context.Context, scope ProjectScope, id, name string) (DevelopmentTarget, platform.WorkerProfile, error) {
-	target, err := s.target(ctx, scope, id)
-	if err != nil {
-		return DevelopmentTarget{}, platform.WorkerProfile{}, err
-	}
+func (s *Service) resolveProfile(ctx context.Context, db rowQuerier, scope ProjectScope, target DevelopmentTarget, name, assignmentID string) (DevelopmentTarget, platform.WorkerProfile, error) {
 	if target.Namespace == "" {
 		return DevelopmentTarget{}, platform.WorkerProfile{}, ErrForbidden
 	}
-	if !slices.Contains(target.ApprovedProfiles, name) {
-		return DevelopmentTarget{}, platform.WorkerProfile{}, ErrInvalidInput
+	var binding poolBinding
+	if assignmentID != "" || target.profilePin != "" || !slices.Contains(target.ApprovedProfiles, name) {
+		if target.Namespace != s.poolNamespace {
+			return DevelopmentTarget{}, platform.WorkerProfile{}, ErrInvalidInput
+		}
+		var err error
+		binding, err = s.findPoolBinding(ctx, db, scope, assignmentID, name)
+		if assignmentID == "" && errors.Is(err, ErrDeploymentNotFound) {
+			return DevelopmentTarget{}, platform.WorkerProfile{}, ErrInvalidInput
+		}
+		if err != nil {
+			return DevelopmentTarget{}, platform.WorkerProfile{}, err
+		}
+		name = binding.profile
 	}
-	gvr := workerResource
-	gvr.Resource = "workerprofiles"
-	resource, err := s.kube.Resource(gvr).Namespace(target.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) || err == nil && resource.GetDeletionTimestamp() != nil {
-		return DevelopmentTarget{}, platform.WorkerProfile{}, ErrInvalidInput
-	}
+	profile, object, err := s.readWorkerProfile(ctx, target.Namespace, name)
 	if err != nil {
 		return DevelopmentTarget{}, platform.WorkerProfile{}, err
+	}
+	if binding.id != "" {
+		if binding.profileUID != string(object.GetUID()) || binding.generation != object.GetGeneration() {
+			return DevelopmentTarget{}, platform.WorkerProfile{}, ErrDeploymentChanged
+		}
+		target.ApprovedProfiles = append(slices.Clone(target.ApprovedProfiles), name)
+		target.profilePin = fmt.Sprintf("%s/%d", binding.profileUID, binding.generation)
+	}
+	return target, profile, nil
+}
+
+func (s *Service) readWorkerProfile(ctx context.Context, namespace, name string) (platform.WorkerProfile, *unstructured.Unstructured, error) {
+	gvr := workerResource
+	gvr.Resource = "workerprofiles"
+	resource, err := s.kube.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && resource.GetDeletionTimestamp() != nil {
+		return platform.WorkerProfile{}, nil, ErrInvalidInput
+	}
+	if err != nil {
+		return platform.WorkerProfile{}, nil, err
 	}
 	spec, _, err := unstructured.NestedMap(resource.Object, "spec")
 	if err != nil {
-		return DevelopmentTarget{}, platform.WorkerProfile{}, err
+		return platform.WorkerProfile{}, nil, err
 	}
 	profile := platform.WorkerProfile{
 		APIVersion: platform.WorkerVersion, Kind: "WorkerProfile",
 		Metadata: platform.ObjectName{Name: resource.GetName(), Namespace: resource.GetNamespace()},
 	}
 	err = runtime.DefaultUnstructuredConverter.FromUnstructured(spec, &profile.Spec)
-	return target, profile, err
+	return profile, resource, err
 }

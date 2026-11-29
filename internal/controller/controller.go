@@ -207,6 +207,10 @@ func (c Controller) reconcile(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	if pin := worker.GetAnnotations()[platform.WorkerAppProfilePinAnnotation]; pin != "" &&
+		pin != fmt.Sprintf("%s/%d", profile.GetUID(), profile.GetGeneration()) {
+		return c.reject(ctx, worker, profile, "ProfileChanged", fmt.Errorf("assigned WorkerProfile %s changed", w.Spec.Profile))
+	}
 	p, err := readProfile(profile)
 	if err != nil {
 		return c.reject(ctx, worker, profile, "InvalidProfile", err)
@@ -275,5 +279,6 @@ func checkCurrent(ctx context.Context, resource dynamic.ResourceInterface, used 
 
 func sameRevision(a, b *unstructured.Unstructured) bool {
 	return a.GetUID() == b.GetUID() && a.GetGeneration() == b.GetGeneration() &&
-		a.GetAnnotations()[platform.WorkerAppSubmissionPendingAnnotation] == b.GetAnnotations()[platform.WorkerAppSubmissionPendingAnnotation]
+		a.GetAnnotations()[platform.WorkerAppSubmissionPendingAnnotation] == b.GetAnnotations()[platform.WorkerAppSubmissionPendingAnnotation] &&
+		a.GetAnnotations()[platform.WorkerAppProfilePinAnnotation] == b.GetAnnotations()[platform.WorkerAppProfilePinAnnotation]
 }
