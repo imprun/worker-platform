@@ -1,5 +1,15 @@
 # 개발 워커 앱 API
 
+## 개발 워커풀 할당
+
+운영자가 준비한 ATE 풀을 개발 네임스페이스의 `WorkerProfile`로 연결하고, Run API 설정의 `workerPools`에 항목을 추가한다. 예를 들어 `{"organizationId":"org-uuid","id":"http-standard","displayName":"개발 HTTP 표준 풀","profile":"arm64-dev"}`를 등록한다. 해당 조직의 프로젝트에도 기존 `projects` 설정이 필요하다. 새 프로젝트에서 콘솔 할당으로 프로필을 관리할 때는 `approvedProfiles`를 빈 배열로 둔다. 기존 정적 승인 프로필은 계속 사용할 수 있다.
+
+- 조직 관리자가 `GET /projects/{project}/worker-pool-candidates`에서 후보와 할당 상태를 조회한다. `PUT /projects/{project}/worker-pool-assignments/{workerPoolId}`로 프로젝트에 할당한다. 두 경로 모두 API Platform의 `GET /projects/{project}/worker-pool-access`에 조직 관리 권한을 확인한다.
+- 프로젝트 조회 권한이 있는 사용자는 `GET /projects/{project}/worker-pool-assignments`에서 할당된 항목만 조회한다. 콘솔은 이 결과로 앱 등록 프로필과 개발 배포 대상 선택지를 채운다.
+- 개발 배포 요청에 `workerPoolAssignmentId`를 보내면 서버가 인증된 조직·프로젝트의 할당에서 프로필을 해석한다. 할당 ID를 생략한 경우 최초 배포는 등록 프로필을 사용하고, 현재 배포에 프로필이 지정된 경우 그 대상을 유지한다. UID 또는 세대가 바뀐 프로필은 기존 할당으로 제출할 수 없다. 리소스 버전, 패키지 갱신과 동일 재시도 계약은 유지한다.
+
+`examples/books/app`은 제한된 샘플 목록을 제공하는 OCI 앱이다. Echo와 같은 공통 런타임과 패키징 도구를 사용한다. 개발 배포 후 `{"query":"한강"}`을 보내면 도서 두 건을 반환한다. 동일 프로젝트의 기존 API에서 고정 경로 POST 연산을 개발 `POST /invoke`에 연결해 같은 응답을 확인한다.
+
 앱 서버에는 인증된 요청에서 조직과 프로젝트를 결정하는 권한 검사, 프로젝트별 승인 프로필과 앱별 개발 호스트 설정, PostgreSQL 및 범위가 제한된 Kubernetes 클라이언트가 필요하다. Run API의 `-worker-app-config-file` 플래그로 경로를 활성화한다. API Platform은 권한 검사를 활성화하고 `worker-app-access` 경로를 제공해야 한다. 워커 API는 해당 HTTPS 서버에 사용자 Bearer 토큰을 전달하여 조직·프로젝트 범위를 확인한다.
 
 콘솔이 `X-Org-Id`를 보낼 때 Run API는 그 조직도 권한 서버에 전달한다. 인증된 조직과 일치할 때만 프로젝트 조회나 변경이 가능하다.
