@@ -106,13 +106,6 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 
 // restorePreviousRoute는 실패한 시도가 마지막으로 변경한 라우트만 복구한다.
 func (d ATEDeployment) restorePreviousRoute(ctx context.Context, candidate Route, previous *Route) error {
-	if previous == nil {
-		return nil
-	}
-	delta, err := routePatch(candidate, previous)
-	if err != nil || len(delta) == 0 {
-		return err
-	}
 	// 준비 제한 시간이 만료된 뒤에도 라우트 복구가 필요하다.
 	restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -120,16 +113,42 @@ func (d ATEDeployment) restorePreviousRoute(ctx context.Context, candidate Route
 	if err != nil {
 		return fmt.Errorf("%w: 복구 전 HTTPRoute 조회 실패: %w", ErrRouteRecoveryUnconfirmed, err)
 	}
-	if current == nil || current.Metadata.UID != previous.Metadata.UID ||
-		current.Metadata.Generation != previous.Metadata.Generation+1 || !candidate.owns(*current) {
-		return nil
+	if previous == nil {
+		if current == nil {
+			return nil
+		}
+		// 생성 응답에서 UID를 받지 않았으므로 다른 시도가 만든 경로일 수 있다.
+		return fmt.Errorf("%w: 최초 게시 이후 HTTPRoute가 남아 있습니다", ErrRouteRecoveryUnconfirmed)
 	}
-	delta, err = routePatch(candidate, current)
-	if err != nil || len(delta) != 0 {
-		return err
+	if current == nil || current.Metadata.UID != previous.Metadata.UID || !candidate.owns(*current) {
+		return fmt.Errorf("%w: HTTPRoute의 등록 식별자가 변경되었습니다", ErrRouteRecoveryUnconfirmed)
 	}
-	if err := d.Cluster.Publish(restore, *previous, current); err != nil {
-		return fmt.Errorf("%w: 이전 활성 HTTPRoute 복구 실패: %w", ErrRouteRecoveryUnconfirmed, err)
+	delta, err := routePatch(*previous, current)
+	if err != nil {
+		return fmt.Errorf("%w: 이전 HTTPRoute 비교 실패: %w", ErrRouteRecoveryUnconfirmed, err)
+	}
+	generation := previous.Metadata.Generation
+	if current.Metadata.Generation != generation || len(delta) != 0 {
+		delta, err := routePatch(candidate, current)
+		if err != nil {
+			return fmt.Errorf("%w: 후보 HTTPRoute 비교 실패: %w", ErrRouteRecoveryUnconfirmed, err)
+		}
+		if current.Metadata.Generation != generation+1 || len(delta) != 0 {
+			return fmt.Errorf("%w: HTTPRoute가 이후 게시에서 변경되었습니다", ErrRouteRecoveryUnconfirmed)
+		}
+		if err := d.Cluster.Publish(restore, *previous, current); err != nil {
+			return fmt.Errorf("%w: 이전 활성 HTTPRoute 복구 실패: %w", ErrRouteRecoveryUnconfirmed, err)
+		}
+		generation = current.Metadata.Generation + 1
+	}
+	restored := *previous
+	restored.Metadata.Generation = generation
+	gateway, err := restored.parentGateway()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRouteRecoveryUnconfirmed, err)
+	}
+	if err := d.awaitRoute(restore, restored, gateway); err != nil {
+		return fmt.Errorf("%w: %w", ErrRouteRecoveryUnconfirmed, err)
 	}
 	return nil
 }
@@ -310,6 +329,10 @@ func (d ATEDeployment) awaitRoute(ctx context.Context, route Route, gateway Gate
 		}
 		if current == nil || !route.owns(*current) {
 			return false, errors.New("HTTPRoute disappeared or its ownership changed after publication")
+		}
+		if route.Metadata.UID != "" && (current.Metadata.UID != route.Metadata.UID ||
+			current.Metadata.Generation != route.Metadata.Generation) {
+			return false, errors.New("HTTPRoute identity or generation changed while waiting for acceptance")
 		}
 		patch, err := routePatch(route, current)
 		if err != nil {

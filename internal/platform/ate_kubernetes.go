@@ -38,6 +38,27 @@ type RouteParentRef struct {
 	Kind        string `json:"kind"`
 }
 
+func (r Route) parentGateway() (GatewayRef, error) {
+	var spec struct {
+		ParentRefs []RouteParentRef `json:"parentRefs"`
+	}
+	if err := json.Unmarshal(r.Spec, &spec); err != nil {
+		return GatewayRef{}, err
+	}
+	if len(spec.ParentRefs) != 1 {
+		return GatewayRef{}, fmt.Errorf("expected one HTTPRoute parent Gateway, got %d", len(spec.ParentRefs))
+	}
+	parent := spec.ParentRefs[0]
+	if parent.Name == "" || (parent.Group != "" && parent.Group != GatewayAPI) ||
+		(parent.Kind != "" && parent.Kind != "Gateway") {
+		return GatewayRef{}, fmt.Errorf("invalid HTTPRoute parent Gateway: %s", parent.Name)
+	}
+	if parent.Namespace == "" {
+		parent.Namespace = r.Metadata.Namespace
+	}
+	return GatewayRef{ObjectName: ObjectName{Namespace: parent.Namespace, Name: parent.Name}, SectionName: parent.SectionName}, nil
+}
+
 func (r Route) acceptedBy(gateway GatewayRef) bool {
 	if r.Status == nil {
 		return false
