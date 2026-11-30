@@ -46,10 +46,20 @@ type ProductionTarget struct {
 }
 
 type ProductionReleaseRequest struct {
-	BuildUUID    string        `json:"buildUuid"`
-	Source       string        `json:"sourceRevision"`
-	Package      PackageChoice `json:"package"`
-	AssignmentID string        `json:"workerPoolAssignmentId"`
+	BuildUUID      string        `json:"buildUuid"`
+	Source         string        `json:"sourceRevision"`
+	Package        PackageChoice `json:"package"`
+	AssignmentID   string        `json:"workerPoolAssignmentId"`
+	TargetRevision string        `json:"targetRevision,omitempty"`
+}
+
+// ProductionReleaseTarget identifies the approved target without exposing its configuration.
+type ProductionReleaseTarget struct {
+	OrganizationID string `json:"organizationId"`
+	ProjectID      string `json:"projectId"`
+	AppID          string `json:"appId"`
+	AssignmentID   string `json:"workerPoolAssignmentId"`
+	TargetRevision string `json:"targetRevision"`
 }
 
 type ProductionReleaseStatus struct {
@@ -78,11 +88,12 @@ type productionRelease struct {
 }
 
 type ProductionReleaseService struct {
-	db     *pgxpool.Pool
-	kube   dynamic.Interface
-	scope  ProjectScope
-	target ProductionTarget
-	probe  *http.Client
+	db             *pgxpool.Pool
+	kube           dynamic.Interface
+	scope          ProjectScope
+	target         ProductionTarget
+	targetRevision string
+	probe          *http.Client
 }
 
 func NewProductionReleaseService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface,
@@ -96,16 +107,48 @@ func NewProductionReleaseService(ctx context.Context, db *pgxpool.Pool, kube dyn
 	if err := target.worker("wpr-config", examplePackage).Validate(); err != nil {
 		return nil, fmt.Errorf("production target: %w", err)
 	}
+	revision, err := target.revision()
+	if err != nil {
+		return nil, fmt.Errorf("hash production target: %w", err)
+	}
 	if err := initializeAppSchema(ctx, db); err != nil {
 		return nil, err
 	}
 	return &ProductionReleaseService{
-		db: db, kube: kube, scope: scope, target: target,
+		db: db, kube: kube, scope: scope, target: target, targetRevision: revision,
 		probe: &http.Client{
 			Timeout:       5 * time.Second,
 			Transport:     &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+	}, nil
+}
+
+func (t ProductionTarget) revision() (string, error) {
+	canonical, err := json.Marshal(t)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(canonical)), nil
+}
+
+func (s *ProductionReleaseService) Target(ctx context.Context, appID string) (ProductionReleaseTarget, error) {
+	if !releaseAppID.MatchString(appID) {
+		return ProductionReleaseTarget{}, ErrInvalidInput
+	}
+	app, err := scanApp(s.db.QueryRow(ctx, appByID, s.scope.OrganizationID, s.scope.ProjectID, appID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ProductionReleaseTarget{}, ErrDeploymentNotFound
+	}
+	if err != nil {
+		return ProductionReleaseTarget{}, err
+	}
+	if app.DeletionRequested {
+		return ProductionReleaseTarget{}, ErrDeletionPending
+	}
+	return ProductionReleaseTarget{
+		OrganizationID: s.scope.OrganizationID, ProjectID: s.scope.ProjectID, AppID: appID,
+		AssignmentID: s.target.AssignmentID, TargetRevision: s.targetRevision,
 	}, nil
 }
 
@@ -202,8 +245,14 @@ func (s *ProductionReleaseService) Prepare(ctx context.Context, appID, promotion
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if !releaseRevision.MatchString(req.TargetRevision) {
+			return ErrInvalidInput
+		}
 		if req.AssignmentID != s.target.AssignmentID {
 			return ErrForbidden
+		}
+		if req.TargetRevision != s.targetRevision {
+			return ErrDeploymentChanged
 		}
 		sum := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", s.scope.OrganizationID, s.scope.ProjectID, promotionID))
 		_, err = tx.Exec(ctx, `INSERT INTO worker_app_production_releases
