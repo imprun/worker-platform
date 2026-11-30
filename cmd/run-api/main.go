@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/imprun/worker-platform/internal/jobs"
+	"k8s.io/client-go/dynamic"
 )
 
 func main() {
@@ -26,17 +27,54 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the Job API")
-	address := flag.String("job-listen", ":8084", "address of the Job HTTP API")
-	dsnFile := flag.String("job-dsn-file", "", "file containing the Job PostgreSQL DSN")
-	tokenFile := flag.String("job-token-file", "", "file containing the namespace Job bearer token")
-	siteKeyFile := flag.String("job-site-key-file", "", "base64 file containing a 32-byte site session encryption key")
-	providerFile := flag.String("job-reauth-token-file", "", "file containing the private site authentication provider bearer token")
-	appsFile := flag.String("worker-app-config-file", "", "워커 앱 프로젝트·개발 라우팅 설정 JSON 파일")
-	productionFile := flag.String("worker-production-config-file", "", "Worker production release target configuration JSON file")
-	productionTokenFile := flag.String("worker-production-token-file", "", "file containing the private Worker production service bearer token")
-	productionAddress := flag.String("worker-production-listen", "", "separate private HTTPS address for Worker production releases")
-	flag.Parse()
+	return runWithArgs(ctx, os.Args[1:], newWorkerKubeClient)
+}
+
+func runWithArgs(ctx context.Context, args []string, kubeClient func() (dynamic.Interface, error)) error {
+	flags := flag.NewFlagSet("run-api", flag.ContinueOnError)
+	namespace := flags.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the Job API")
+	address := flags.String("job-listen", ":8084", "address of the Job HTTP API")
+	dsnFile := flags.String("job-dsn-file", "", "file containing the Job PostgreSQL DSN")
+	tokenFile := flags.String("job-token-file", "", "file containing the namespace Job bearer token")
+	siteKeyFile := flags.String("job-site-key-file", "", "base64 file containing a 32-byte site session encryption key")
+	providerFile := flags.String("job-reauth-token-file", "", "file containing the private site authentication provider bearer token")
+	appsFile := flags.String("worker-app-config-file", "", "워커 앱 프로젝트·개발 라우팅 설정 JSON 파일")
+	appsDSN := flags.String("worker-app-dsn-file", "", "file containing the Worker Apps PostgreSQL DSN in migrate or restricted mode")
+	mode := flags.String("database-mode", "legacy", "database startup mode: legacy, migrate, or restricted")
+	productionFile := flags.String("worker-production-config-file", "", "Worker production release target configuration JSON file")
+	productionTokenFile := flags.String("worker-production-token-file", "", "file containing the private Worker production service bearer token")
+	productionAddress := flags.String("worker-production-listen", "", "separate private HTTPS address for Worker production releases")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	switch *mode {
+	case "legacy":
+		if *appsDSN != "" {
+			return errors.New("legacy mode uses -job-dsn-file for Worker Apps and Production releases")
+		}
+	case "migrate", "restricted":
+		if *productionFile != "" || *productionTokenFile != "" || *productionAddress != "" {
+			return errors.New("database migrate and restricted modes do not start the Production release listener")
+		}
+	default:
+		return errors.New("database mode must be legacy, migrate, or restricted")
+	}
+	if *mode == "migrate" {
+		if *appsFile != "" {
+			return errors.New("database migrate mode takes DSN files without a Worker Apps service configuration")
+		}
+		return migrateDatabases(ctx, *dsnFile, *appsDSN)
+	}
+	restricted := *mode == "restricted"
+	if restricted && *appsFile != "" && *appsDSN == "" {
+		return errors.New("restricted Worker Apps mode requires -worker-app-dsn-file")
+	}
+	if *appsDSN != "" && *appsFile == "" {
+		return errors.New("-worker-app-dsn-file requires -worker-app-config-file for serving")
+	}
 	if *namespace == "" || *address == "" || *dsnFile == "" || *tokenFile == "" {
 		return errors.New("Run API requires -namespace, -job-listen, -job-dsn-file and -job-token-file")
 	}
@@ -61,7 +99,11 @@ func run(ctx context.Context) error {
 		}
 	}
 	init, cancel := context.WithTimeout(ctx, 15*time.Second)
-	store, err := jobs.OpenFiles(init, *namespace, *dsnFile, *siteKeyFile)
+	openJobs := jobs.OpenFiles
+	if restricted {
+		openJobs = jobs.OpenPreparedFiles
+	}
+	store, err := openJobs(init, *namespace, *dsnFile, *siteKeyFile)
 	cancel()
 	if err != nil {
 		return err
@@ -70,21 +112,35 @@ func run(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/", jobs.Handler(store, token, providerToken))
+	var checkApps func(context.Context) error
 	if *appsFile != "" {
+		appDSNFile := *appsDSN
+		if appDSNFile == "" {
+			appDSNFile = *dsnFile
+		}
 		init, cancel := context.WithTimeout(ctx, 15*time.Second)
-		handler, closeApps, err := openWorkerApps(init, *appsFile, *dsnFile, *namespace)
+		handler, appsPool, err := openWorkerApps(init, *appsFile, appDSNFile, *namespace, restricted, kubeClient)
+		if err == nil && restricted {
+			err = checkRuntimeLogins(init, store, appsPool)
+		}
 		cancel()
 		if err != nil {
+			if appsPool != nil {
+				appsPool.Close()
+			}
 			return err
 		}
-		defer closeApps()
+		defer appsPool.Close()
+		if restricted {
+			checkApps = appsPool.Ping
+		}
 		mux.Handle("/projects/", handler)
 	}
 
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		probe, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := store.Ping(probe); err != nil {
+		if store.Ping(probe) != nil || checkApps != nil && checkApps(probe) != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

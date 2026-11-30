@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,18 +18,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-//go:embed schema.sql
-var schemaSQL string
-
-//go:embed schema_site_sessions.sql
-var siteSessionSchema string
-
-//go:embed schema_pool_slots.sql
-var poolSlotSchema string
-
-//go:embed schema_publications.sql
-var publicationSchema string
-
 type Store struct {
 	pool       *pgxpool.Pool
 	namespace  string
@@ -38,9 +25,20 @@ type Store struct {
 }
 
 func OpenFiles(ctx context.Context, namespace, dsnFile, siteKeyFile string) (*Store, error) {
-	dsn, err := os.ReadFile(dsnFile)
-	if err != nil || strings.TrimSpace(string(dsn)) == "" {
-		return nil, errors.New("read nonempty Job PostgreSQL DSN file")
+	return openFiles(ctx, namespace, dsnFile, siteKeyFile, initializeSchema)
+}
+
+// OpenPreparedFiles uses a provisioned Job schema without running migrations.
+func OpenPreparedFiles(ctx context.Context, namespace, dsnFile, siteKeyFile string) (*Store, error) {
+	return openFiles(ctx, namespace, dsnFile, siteKeyFile, func(ctx context.Context, pool *pgxpool.Pool) error {
+		return verifyPreparedSchema(ctx, pool, siteKeyFile != "")
+	})
+}
+
+func openFiles(ctx context.Context, namespace, dsnFile, siteKeyFile string, prepare func(context.Context, *pgxpool.Pool) error) (*Store, error) {
+	dsn, err := readDSNFile(dsnFile)
+	if err != nil {
+		return nil, err
 	}
 	var siteKey []byte
 	if siteKeyFile != "" {
@@ -53,10 +51,14 @@ func OpenFiles(ctx context.Context, namespace, dsnFile, siteKeyFile string) (*St
 			return nil, errors.New("site session key must encode 32 bytes in base64")
 		}
 	}
-	return Open(ctx, strings.TrimSpace(string(dsn)), namespace, siteKey)
+	return open(ctx, dsn, namespace, siteKey, prepare)
 }
 
 func Open(ctx context.Context, dsn, namespace string, siteKey []byte) (*Store, error) {
+	return open(ctx, dsn, namespace, siteKey, initializeSchema)
+}
+
+func open(ctx context.Context, dsn, namespace string, siteKey []byte, prepare func(context.Context, *pgxpool.Pool) error) (*Store, error) {
 	var siteCipher cipher.AEAD
 	if len(siteKey) != 0 {
 		if len(siteKey) != 32 {
@@ -71,6 +73,27 @@ func Open(ctx context.Context, dsn, namespace string, siteKey []byte) (*Store, e
 			return nil, err
 		}
 	}
+	pool, err := openPool(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepare(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &Store{pool: pool, namespace: namespace, siteCipher: siteCipher}, nil
+}
+
+func readDSNFile(dsnFile string) (string, error) {
+	dsn, err := os.ReadFile(dsnFile)
+	value := strings.TrimSpace(string(dsn))
+	if err != nil || value == "" {
+		return "", errors.New("read nonempty Job PostgreSQL DSN file")
+	}
+	return value, nil
+}
+
+func openPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, errors.New("invalid PostgreSQL DSN")
@@ -80,42 +103,19 @@ func Open(ctx context.Context, dsn, namespace string, siteKey []byte) (*Store, e
 	if err != nil {
 		return nil, errors.New("configure PostgreSQL pool")
 	}
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1230002533, 1)"); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, "CREATE TABLE IF NOT EXISTS wp_job_migrations (version integer PRIMARY KEY)"); err != nil {
-			return err
-		}
-		for _, migration := range []struct {
-			version int
-			sql     string
-		}{{2, siteSessionSchema}, {3, poolSlotSchema}, {4, publicationSchema}} {
-			added, err := tx.Exec(ctx, "INSERT INTO wp_job_migrations VALUES ($1) ON CONFLICT DO NOTHING", migration.version)
-			if err != nil {
-				return err
-			}
-			if added.RowsAffected() == 1 {
-				if _, err := tx.Exec(ctx, migration.sql); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		pool.Close()
-		return nil, errors.New("initialize PostgreSQL Job schema")
-	}
-	return &Store{pool: pool, namespace: namespace, siteCipher: siteCipher}, nil
+	return pool, nil
 }
 
 func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+// RuntimeLogin identifies the authenticated PostgreSQL login, even if the connection changed roles.
+func (s *Store) RuntimeLogin(ctx context.Context) (string, error) {
+	var login string
+	err := s.pool.QueryRow(ctx, "SELECT session_user::text").Scan(&login)
+	return login, err
+}
 
 func recordRevision(ctx context.Context, tx pgx.Tx, workerUID, revision string, snapshot platform.JobRevision) error {
 	cfg, err := json.Marshal(snapshot)

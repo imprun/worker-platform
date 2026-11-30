@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
-	"strings"
 
 	"github.com/imprun/worker-platform/internal/platform"
 	"github.com/imprun/worker-platform/internal/workerapps"
@@ -35,7 +35,15 @@ type workerAppProject struct {
 // 앱 ID를 개발 호스트의 한 DNS 레이블로 사용한다.
 var appHostnameLabel = regexp.MustCompile(`^app-[a-f0-9]{36}$`)
 
-func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) (http.Handler, func(), error) {
+func newWorkerKubeClient() (dynamic.Interface, error) {
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, errors.New("워커 앱 Kubernetes 서비스 계정을 구성할 수 없습니다")
+	}
+	return dynamic.NewForConfig(config)
+}
+
+func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string, restricted bool, newKubeClient func() (dynamic.Interface, error)) (http.Handler, *pgxpool.Pool, error) {
 	data, err := os.ReadFile(configFile)
 	if err != nil {
 		return nil, nil, errors.New("워커 앱 설정을 읽을 수 없습니다")
@@ -62,23 +70,19 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 		}
 		projects[key] = project.ApprovedProfiles
 	}
-	kubeConfig, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, nil, errors.New("워커 앱 Kubernetes 서비스 계정을 구성할 수 없습니다")
-	}
-	kube, err := dynamic.NewForConfig(kubeConfig)
+	kube, err := newKubeClient()
 	if err != nil {
 		return nil, nil, err
 	}
-	dsn, err := os.ReadFile(dsnFile)
+	pool, err := openWorkerAppsPool(ctx, dsnFile)
 	if err != nil {
-		return nil, nil, errors.New("워커 앱 PostgreSQL 연결 파일을 읽을 수 없습니다")
+		return nil, nil, err
 	}
-	pool, err := pgxpool.New(ctx, strings.TrimSpace(string(dsn)))
-	if err != nil {
-		return nil, nil, errors.New("워커 앱 PostgreSQL 연결을 구성할 수 없습니다")
+	openService := workerapps.NewService
+	if restricted {
+		openService = workerapps.NewRestrictedService
 	}
-	service, err := workerapps.NewService(ctx, pool, kube, func(_ context.Context, scope workerapps.ProjectScope, id string) (workerapps.DevelopmentTarget, error) {
+	service, err := openService(ctx, pool, kube, func(_ context.Context, scope workerapps.ProjectScope, id string) (workerapps.DevelopmentTarget, error) {
 		profiles, ok := projects[scope]
 		if !ok {
 			return workerapps.DevelopmentTarget{}, workerapps.ErrForbidden
@@ -96,6 +100,9 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 	})
 	if err != nil {
 		pool.Close()
+		if restricted {
+			return nil, nil, fmt.Errorf("verify restricted Worker Apps PostgreSQL schema: %w", err)
+		}
 		return nil, nil, errors.New("워커 앱 PostgreSQL 스키마를 준비할 수 없습니다")
 	}
 	restrictProjects := func(resolve workerapps.ProjectAccess) workerapps.ProjectAccess {
@@ -110,9 +117,13 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 	projectAccess := restrictProjects(access)
 	mux := workerapps.Handler(projectAccess, service, retire)
 	if len(config.WorkerPools) != 0 {
-		poolAccess, err := workerapps.PlatformWorkerPoolAccess(config.PlatformURL)
+		err := service.RequirePoolAssignmentWrites(ctx)
 		if err == nil {
 			err = service.ConfigureDevelopmentPools(namespace, config.WorkerPools)
+		}
+		var poolAccess workerapps.ProjectAccess
+		if err == nil {
+			poolAccess, err = workerapps.PlatformWorkerPoolAccess(config.PlatformURL)
 		}
 		if err != nil {
 			pool.Close()
@@ -120,5 +131,5 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 		}
 		workerapps.RegisterPoolRoutes(mux, projectAccess, restrictProjects(poolAccess), service)
 	}
-	return mux, pool.Close, nil
+	return mux, pool, nil
 }

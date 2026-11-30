@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,28 @@ func TestPostgresPoolMigrationPreservesExistingRuns(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed v2 database: %v", err)
 	}
+	dsnFile := filepath.Join(t.TempDir(), "db-dsn")
+	if err := os.WriteFile(dsnFile, []byte(legacyDSN), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := OpenPreparedFiles(ctx, "legacy", dsnFile, ""); err == nil {
+		store.Close()
+		t.Fatal("prepared startup accepted a v2 schema")
+	} else if !strings.Contains(err.Error(), "migrations are incomplete") {
+		t.Fatalf("v2 startup did not reach the migration check: %v", err)
+	}
+	for range 2 {
+		if err := MigrateFile(ctx, dsnFile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store, err := OpenPreparedFiles(ctx, "legacy", dsnFile, ""); err == nil {
+		store.Close()
+		t.Fatal("prepared startup accepted the migration owner")
+	} else if !strings.Contains(err.Error(), "elevated schema or table privileges") {
+		t.Fatalf("migrated schema did not reach the owner check: %v", err)
+	}
+	// Controller-side compatibility checks continue to use the schema owner.
 	store, err := Open(ctx, legacyDSN, "legacy", nil)
 	if err != nil {
 		t.Fatal(err)

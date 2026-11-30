@@ -29,26 +29,39 @@ type Service struct {
 	db            *pgxpool.Pool
 	kube          dynamic.Interface
 	target        TargetResolver
+	restricted    bool
 	poolNamespace string
 	poolCatalog   map[string][]DevelopmentPool
 }
 
 func NewService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver) (*Service, error) {
-	if db == nil || kube == nil || target == nil {
-		return nil, errors.New("앱 저장소, Kubernetes 클라이언트와 개발 환경 설정이 필요합니다")
+	service, err := newService(db, kube, target)
+	if err != nil {
+		return nil, err
 	}
 	if err := initializeAppSchema(ctx, db); err != nil {
 		return nil, err
+	}
+	return service, nil
+}
+
+func newService(db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver) (*Service, error) {
+	if db == nil || kube == nil || target == nil {
+		return nil, errors.New("앱 저장소, Kubernetes 클라이언트와 개발 환경 설정이 필요합니다")
 	}
 	return &Service{db: db, kube: kube, target: target}, nil
 }
 
 func initializeAppSchema(ctx context.Context, db *pgxpool.Pool) error {
+	return migrateAppSchema(ctx, db, schemaSQL)
+}
+
+func migrateAppSchema(ctx context.Context, db *pgxpool.Pool, migration string) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(489311756452904614)"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schemaSQL)
+		_, err := tx.Exec(ctx, migration)
 		return err
 	})
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/imprun/worker-platform/internal/platform"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -27,7 +28,11 @@ const appDeletionForUpdate = `SELECT deletion_request, deleted_at IS NOT NULL FR
 func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, authorize func(string) error) (bool, error) {
 	var requestID string
 	var removed bool
-	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	var txOptions pgx.TxOptions
+	if s.restricted {
+		txOptions.IsoLevel = pgx.ReadCommitted
+	}
+	err := pgx.BeginTxFunc(ctx, s.db, txOptions, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, appDeletionForUpdate, scope.OrganizationID, scope.ProjectID, id).Scan(&requestID, &removed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrDeploymentNotFound
@@ -35,14 +40,17 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		if err != nil || removed || requestID != "" {
 			return err
 		}
-		var pinned bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM worker_app_production_releases
-			WHERE organization_id = $1 AND project_id = $2 AND app_id = $3)`,
-			scope.OrganizationID, scope.ProjectID, id).Scan(&pinned); err != nil {
-			return err
-		}
-		if pinned {
-			return ErrProductionReleaseRetained
+		// The restricted role relies on the owner-installed trigger for this check.
+		if !s.restricted {
+			var pinned bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM worker_app_production_releases
+				WHERE organization_id = $1 AND project_id = $2 AND app_id = $3)`,
+				scope.OrganizationID, scope.ProjectID, id).Scan(&pinned); err != nil {
+				return err
+			}
+			if pinned {
+				return ErrProductionReleaseRetained
+			}
 		}
 
 		var request [16]byte
@@ -53,7 +61,7 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		_, err = tx.Exec(ctx, `UPDATE worker_apps SET deletion_request = $4
 			WHERE organization_id = $1 AND project_id = $2 AND app_id = $3`,
 			scope.OrganizationID, scope.ProjectID, id, requestID)
-		return err
+		return retirementWriteError(err)
 	})
 	if err != nil || removed {
 		return removed, err
@@ -73,7 +81,7 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		return false, err
 	}
 
-	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, s.db, txOptions, func(tx pgx.Tx) error {
 		var current string
 		err := tx.QueryRow(ctx, appDeletionForUpdate, scope.OrganizationID, scope.ProjectID, id).Scan(&current, &removed)
 		if err != nil || removed {
@@ -93,9 +101,17 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		_, err = tx.Exec(ctx, `UPDATE worker_apps SET deleted_at = CURRENT_TIMESTAMP, deletion_request = ''
 			WHERE organization_id = $1 AND project_id = $2 AND app_id = $3`,
 			scope.OrganizationID, scope.ProjectID, id)
-		return err
+		return retirementWriteError(err)
 	})
 	return removed && err == nil, err
+}
+
+func retirementWriteError(err error) error {
+	var pgerr *pgconn.PgError
+	if errors.As(err, &pgerr) && pgerr.Code == "23514" && pgerr.ConstraintName == "worker_apps_retained_release" {
+		return ErrProductionReleaseRetained
+	}
+	return err
 }
 
 func (target DevelopmentTarget) removeDevelopment(ctx context.Context, client dynamic.Interface, scope ProjectScope, id string) (bool, error) {

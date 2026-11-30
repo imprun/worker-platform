@@ -1,0 +1,37 @@
+FROM golang:1.27.4 AS toolchain
+FROM postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+
+COPY --from=toolchain /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}" GOCACHE=/tmp/go-build GOMODCACHE=/tmp/go-mod CGO_ENABLED=0
+WORKDIR /src
+COPY . .
+USER postgres
+
+RUN <<'SHELL'
+set -eu
+fixture=$(mktemp -d)
+trap 'pg_ctl -D "$fixture/data" -m fast -w stop >/dev/null 2>&1 || true; rm -rf "$fixture"' EXIT
+owner_password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+runtime_password=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+printf '%s\n' "$owner_password" > "$fixture/password"
+initdb -D "$fixture/data" -U fixture_owner -A scram-sha-256 --pwfile="$fixture/password" \
+    --encoding=UTF8 --no-locale >/dev/null
+rm -f "$fixture/password"
+pg_ctl -D "$fixture/data" -l "$fixture/postgres.log" -o '-h 127.0.0.1 -p 15432' -w start
+owner="postgres://fixture_owner:$owner_password@127.0.0.1:15432"
+printf '%s\n' "$owner/postgres?sslmode=disable" > "$fixture/admin-dsn"
+psql -X -q -w "$owner/postgres?sslmode=disable" -v ON_ERROR_STOP=1 -v runtime_password="$runtime_password" <<'SQL'
+CREATE DATABASE worker_ci_jobs;
+CREATE DATABASE worker_ci_apps;
+CREATE ROLE fixture_apps LOGIN PASSWORD :'runtime_password';
+SQL
+
+export WORKER_RESTRICTED_TEST_REQUIRED=1
+export WORKER_RESTRICTED_TEST_ADMIN_DSN_FILE="$fixture/admin-dsn"
+export WORKER_RESTRICTED_TEST_DATA_DIR="$fixture/data"
+export WORKER_JOB_TEST_DSN="$owner/worker_ci_jobs?sslmode=disable"
+export WORKER_APP_TEST_DSN="$owner/worker_ci_apps?sslmode=disable"
+export WORKER_APP_RESTRICTED_TEST_DSN="postgres://fixture_apps:$runtime_password@127.0.0.1:15432/worker_ci_apps?sslmode=disable"
+go test -count=1 -v -run '^(TestRestrictedRunAPIWithPostgreSQL|TestRestrictedApp.*Postgres|TestPostgres.*|TestWorkerAppPostgresHTTP)$' \
+    ./cmd/run-api ./internal/jobs ./internal/workerapps
+SHELL
