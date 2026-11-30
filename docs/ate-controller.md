@@ -141,3 +141,11 @@ Kubernetes v1.36.6, Gateway API v1.6.1, agentgateway v1.7.0, ATE v1.0.0의 별�
 패키지 필드는 이미지 기반 워커와 기존 상태 레코드에서 비어 있을 수 있다. 활성 리비전은 컨트롤러의 게시 확인 결과이며, 인증된 개발 Gateway 요청에서 실제로 응답한 리비전은 호출 결과로 검증한다.
 
 새 리비전의 라우트를 기록한 뒤 Gateway 확인에 실패하면 이전 활성 라우트를 복구한다. 동일한 UID·소유자에서 실패한 시도가 기록한 세대와 명세가 그대로일 때만 되돌린다. 이미 더 새 라우트가 반영되었으면 해당 변경을 보존한다. 라우트 복구가 실패하면 최근 시도에 `RouteRecoveryUnconfirmed`를 표시한다. 이때 활성 리비전은 마지막 게시 확인값이며, 실제 응답은 Gateway 재호출로 확인해야 한다.
+
+## 개발 앱 삭제 시 활성 Actor 정리
+
+격리된 개발 Atespace에서 등록 앱 삭제와 함께 마지막으로 게시된 동기 Actor를 정리하려면 Run API의 워커 앱 설정에 `actorRetirement`를 추가한다. `atespace`는 전용 개발 공간이다. `control`에는 `address`, `caFile`, `tokenFile`을 지정한다. TLS 호스트 이름 재정의가 필요한 환경은 `serverName`을 함께 지정한다. 서비스 계정에는 해당 Atespace의 Actor 조회와 삭제만 허용한다. 설정을 생략한 배포는 기존 삭제 흐름을 사용한다.
+
+Platform API의 삭제 예약 확인 후 Run API가 HTTPWorker와 Actor의 UID를 PostgreSQL에 기록한다. HTTPWorker와 HTTPRoute가 모두 사라지면 ATE에 같은 UID와 버전으로 삭제를 요청한다. ATE에서 Actor가 사라질 때까지 `202 Accepted`로 삭제 대기를 유지한다. 이 기록이 남은 상태에서 연동 설정을 제거하면 `503 Service Unavailable`로 재시도할 수 있다. 인스턴스 교체 전에도 같은 개발 네임스페이스와 Atespace를 사용한다.
+
+이 경로는 등록된 동기 개발 앱의 마지막 게시 Actor를 정리한다. Job 실행, 보존 중인 Production 릴리스, 수동 관리 HTTPWorker, 이전 리비전과 준비 중 실패한 Actor는 각 수명주기에 따라 관리한다. 이미 삭제된 앱에서 누락된 Actor 소유권은 별도로 확인한다.

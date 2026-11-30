@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/imprun/worker-platform/internal/platform"
 	"github.com/jackc/pgx/v5"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 )
@@ -22,6 +25,9 @@ var (
 )
 
 const appDeletionForUpdate = `SELECT deletion_request, deleted_at IS NOT NULL FROM worker_apps
+	WHERE organization_id = $1 AND project_id = $2 AND app_id = $3 FOR UPDATE`
+
+const appRetirementForUpdate = `SELECT deletion_request, deleted_at IS NOT NULL, retirement_actor FROM worker_apps
 	WHERE organization_id = $1 AND project_id = $2 AND app_id = $3 FOR UPDATE`
 
 func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, authorize func(string) error) (bool, error) {
@@ -64,7 +70,8 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		if errors.Is(err, ErrAppInUse) {
 			// 권한 서버에 저장된 거부 결과만 준비 중인 요청을 되돌릴 수 있다.
 			_, resetErr := s.db.Exec(ctx, `UPDATE worker_apps SET deletion_request = ''
-				WHERE organization_id = $1 AND project_id = $2 AND app_id = $3 AND deletion_request = $4 AND deleted_at IS NULL`,
+				WHERE organization_id = $1 AND project_id = $2 AND app_id = $3 AND deletion_request = $4
+					AND deleted_at IS NULL AND retirement_actor IS NULL`,
 				scope.OrganizationID, scope.ProjectID, id, requestID)
 			if resetErr != nil {
 				return false, resetErr
@@ -75,7 +82,8 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var current string
-		err := tx.QueryRow(ctx, appDeletionForUpdate, scope.OrganizationID, scope.ProjectID, id).Scan(&current, &removed)
+		var saved []byte
+		err := tx.QueryRow(ctx, appRetirementForUpdate, scope.OrganizationID, scope.ProjectID, id).Scan(&current, &removed, &saved)
 		if err != nil || removed {
 			return err
 		}
@@ -86,9 +94,59 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		if err != nil {
 			return err
 		}
-		removed, err = target.removeDevelopment(ctx, s.kube, scope, id)
+		name, owner, err := deploymentIdentity(scope.OrganizationID, scope.ProjectID, id)
+		if err != nil {
+			return err
+		}
+		workers := s.kube.Resource(workerResource).Namespace(target.Namespace)
+		worker, err := workers.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			worker = nil
+		} else if err != nil {
+			return err
+		} else if worker.GetUID() == "" || worker.GetAnnotations()[appOwnerAnnotation] != owner {
+			return ErrDeploymentChanged
+		}
+		var active platform.OwnedActiveActor
+		if len(saved) != 0 {
+			if err := json.Unmarshal(saved, &active); err != nil {
+				return err
+			}
+			if target.RetireActor == nil || active.Atespace != target.RetirementSpace || active.WorkerNamespace != target.Namespace {
+				return ErrRetirementUnavailable
+			}
+			if worker != nil && active.WorkerUID != string(worker.GetUID()) {
+				return ErrDeploymentChanged
+			}
+		}
+		if target.RetireActor != nil && worker != nil && worker.GetDeletionTimestamp() == nil {
+			candidate, err := activeDevelopmentActor(worker, target.RetirementSpace)
+			if err != nil {
+				return err
+			}
+			if candidate != active {
+				if candidate == (platform.OwnedActiveActor{}) {
+					return ErrDeploymentChanged
+				}
+				// Persist ownership before deleting the Kubernetes record that supplied it.
+				_, err = tx.Exec(ctx, `UPDATE worker_apps SET retirement_actor = $4
+					WHERE organization_id = $1 AND project_id = $2 AND app_id = $3`,
+					scope.OrganizationID, scope.ProjectID, id, candidate)
+				return err
+			}
+		}
+		removed, err = target.removeDevelopment(ctx, s.kube, workers, name, worker)
 		if err != nil || !removed {
 			return err
+		}
+		if active != (platform.OwnedActiveActor{}) {
+			removed, err = target.RetireActor(ctx, active)
+			if err != nil {
+				return errors.Join(ErrRetirementUnavailable, err)
+			}
+			if !removed {
+				return nil
+			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE worker_apps SET deleted_at = CURRENT_TIMESTAMP, deletion_request = ''
 			WHERE organization_id = $1 AND project_id = $2 AND app_id = $3`,
@@ -98,38 +156,61 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 	return removed && err == nil, err
 }
 
-func (target DevelopmentTarget) removeDevelopment(ctx context.Context, client dynamic.Interface, scope ProjectScope, id string) (bool, error) {
-	name, owner, err := deploymentIdentity(scope.OrganizationID, scope.ProjectID, id)
-	if err != nil {
-		return false, err
-	}
-	workers := client.Resource(workerResource).Namespace(target.Namespace)
-	worker, err := workers.Get(ctx, name, metav1.GetOptions{})
-	switch {
-	case err == nil:
-		uid := worker.GetUID()
-		if uid == "" || worker.GetAnnotations()[appOwnerAnnotation] != owner {
-			return false, ErrDeploymentChanged
-		}
+func (target DevelopmentTarget) removeDevelopment(ctx context.Context, client dynamic.Interface,
+	workers dynamic.ResourceInterface, name string, worker *unstructured.Unstructured,
+) (bool, error) {
+	if worker != nil {
 		if worker.GetDeletionTimestamp() != nil {
 			return false, nil
 		}
+		uid, resourceVersion := worker.GetUID(), worker.GetResourceVersion()
 		foreground := metav1.DeletePropagationForeground
 		if err := workers.Delete(ctx, name, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &uid}, PropagationPolicy: &foreground,
+			Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}, PropagationPolicy: &foreground,
 		}); err != nil && !apierrors.IsNotFound(err) {
+			if apierrors.IsConflict(err) {
+				return false, ErrDeploymentChanged
+			}
 			return false, err
 		}
 		return false, nil
-	case !apierrors.IsNotFound(err):
-		return false, err
 	}
 
 	// 소유한 HTTPWorker의 종속 HTTPRoute가 없어져야 등록 삭제를 완료한다.
 	routes := schema.GroupVersionResource{Group: platform.GatewayAPI, Version: "v1", Resource: "httproutes"}
-	_, err = client.Resource(routes).Namespace(target.Namespace).Get(ctx, name, metav1.GetOptions{})
+	_, err := client.Resource(routes).Namespace(target.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
 	return false, err
+}
+
+func activeDevelopmentActor(worker *unstructured.Unstructured, space string) (platform.OwnedActiveActor, error) {
+	var actor platform.OwnedActiveActor
+	job, _, _ := unstructured.NestedBool(worker.Object, "spec", "jobEnabled")
+	_, pinned, _ := unstructured.NestedFieldNoCopy(worker.Object, "spec", "productionRelease")
+	active, found, err := unstructured.NestedMap(worker.Object, "status", "active")
+	if err != nil || job || pinned || !found {
+		return actor, err
+	}
+	actor.Atespace, _ = active["atespace"].(string)
+	actor.Name, _ = active["actor"].(string)
+	actor.UID, _ = active["actorUID"].(string)
+	actor.WorkerUID = string(worker.GetUID())
+	actor.WorkerNamespace = worker.GetNamespace()
+	revision, _ := active["revision"].(string)
+	route, _ := active["route"].(string)
+	if actor.Atespace != space {
+		return platform.OwnedActiveActor{}, nil
+	}
+	activeGeneration, _, err := unstructured.NestedInt64(active, "generation")
+	if err != nil || activeGeneration > worker.GetGeneration() || activeGeneration < 1 {
+		return platform.OwnedActiveActor{}, ErrDeploymentChanged
+	}
+	if !releaseRevision.MatchString(revision) || !releaseUUID.MatchString(actor.UID) ||
+		actor.Name != fmt.Sprintf("wp-%s-%s", worker.GetName(), revision[:18]) ||
+		route != worker.GetNamespace()+"/"+worker.GetName() {
+		return platform.OwnedActiveActor{}, ErrDeploymentChanged
+	}
+	return actor, nil
 }

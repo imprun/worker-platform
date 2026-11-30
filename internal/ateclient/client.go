@@ -46,32 +46,50 @@ type Client struct {
 	probe   routerProbe
 }
 
+type ControlConfig struct {
+	Address    string `json:"address"`
+	CAFile     string `json:"caFile"`
+	TokenFile  string `json:"tokenFile"`
+	ServerName string `json:"serverName,omitempty"`
+}
+
 func (o Options) Open() (*Client, error) {
-	host, port, err := net.SplitHostPort(o.address)
-	if err != nil || host == "" || port == "" || o.ca == "" || o.tokenFile == "" {
-		return nil, errors.New("ATE deployment requires -ate-address host:port, -ate-ca, and -ate-token-file")
-	}
-	roots, err := loadTrust(o.ca)
+	client, err := OpenControl(ControlConfig{Address: o.address, CAFile: o.ca, TokenFile: o.tokenFile, ServerName: o.serverName})
 	if err != nil {
-		return nil, fmt.Errorf("load ATE Control trust: %w", err)
-	}
-	token := ateTokenFile(o.tokenFile)
-	if _, err := token.GetRequestMetadata(context.Background()); err != nil {
 		return nil, err
 	}
 	probe, err := o.newRouterProbe()
 	if err != nil {
+		client.Close()
 		return nil, err
 	}
-	conn, err := grpc.NewClient(o.address,
+	client.probe = probe
+	return client, nil
+}
+
+// OpenControl connects to the authenticated ATE control plane without needing a Router identity.
+func OpenControl(config ControlConfig) (*Client, error) {
+	host, port, err := net.SplitHostPort(config.Address)
+	if err != nil || host == "" || port == "" || config.CAFile == "" || config.TokenFile == "" {
+		return nil, errors.New("ATE deployment requires -ate-address host:port, -ate-ca, and -ate-token-file")
+	}
+	roots, err := loadTrust(config.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("load ATE Control trust: %w", err)
+	}
+	token := ateTokenFile(config.TokenFile)
+	if _, err := token.GetRequestMetadata(context.Background()); err != nil {
+		return nil, err
+	}
+	conn, err := grpc.NewClient(config.Address,
 		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-			MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: o.serverName,
+			MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: config.ServerName,
 		})),
 		grpc.WithPerRPCCredentials(token))
 	if err != nil {
 		return nil, fmt.Errorf("configure ATE Control client: %w", err)
 	}
-	return &Client{Control: ate.NewControlClient(conn), conn: conn, probe: probe}, nil
+	return &Client{Control: ate.NewControlClient(conn), conn: conn}, nil
 }
 
 func (c *Client) Ready(ctx context.Context, actor *ate.ObjectRef, expectedRevision string) (bool, error) {
