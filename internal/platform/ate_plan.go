@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	PoolIDLabel    = "workerplatform.imprun.dev/pool-id"
-	actorReadyPath = "/readyz"
+	PoolIDLabel              = "workerplatform.imprun.dev/pool-id"
+	actorReadyPath           = "/readyz"
+	executionRevisionProofV1 = "v1"
 )
 
 type WorkerProfile struct {
@@ -29,16 +30,18 @@ type WorkerProfile struct {
 }
 
 type WorkerProfileSpec struct {
-	Atespace      string       `yaml:"atespace" json:"atespace"`
-	WorkerPool    ObjectName   `yaml:"workerPool" json:"workerPool"`
-	PoolID        string       `yaml:"poolID" json:"poolID"`
-	Architecture  string       `yaml:"architecture" json:"architecture"`
-	SandboxClass  string       `yaml:"sandboxClass" json:"sandboxClass"`
-	CPU           string       `yaml:"cpu" json:"cpu"`
-	Memory        string       `yaml:"memory" json:"memory"`
-	Egress        []EgressRule `yaml:"egress" json:"egress"`
-	RuntimeImage  string       `yaml:"runtimeImage,omitempty" json:"runtimeImage,omitempty"`
-	AppRegistryCA string       `yaml:"appRegistryCA,omitempty" json:"appRegistryCA,omitempty"`
+	Atespace               string       `yaml:"atespace" json:"atespace"`
+	WorkerPool             ObjectName   `yaml:"workerPool" json:"workerPool"`
+	PoolID                 string       `yaml:"poolID" json:"poolID"`
+	Architecture           string       `yaml:"architecture" json:"architecture"`
+	SandboxClass           string       `yaml:"sandboxClass" json:"sandboxClass"`
+	CPU                    string       `yaml:"cpu" json:"cpu"`
+	Memory                 string       `yaml:"memory" json:"memory"`
+	Egress                 []EgressRule `yaml:"egress" json:"egress"`
+	RuntimeImage           string       `yaml:"runtimeImage,omitempty" json:"runtimeImage,omitempty"`
+	AppRegistryCA          string       `yaml:"appRegistryCA,omitempty" json:"appRegistryCA,omitempty"`
+	ExecutionRevisionProof string       `yaml:"executionRevisionProof,omitempty" json:"executionRevisionProof,omitempty"`
+	WorkerPoolPin          *ObjectPin   `yaml:"-" json:"-"`
 }
 
 type EgressRule struct {
@@ -74,6 +77,9 @@ func (p WorkerProfile) Validate() error {
 	}
 	if s.RuntimeImage != "" && (!imagePattern.MatchString(s.RuntimeImage) || len(s.RuntimeImage) > 512) {
 		return errors.New("profile runtimeImage must be a repository reference pinned to a SHA-256 digest")
+	}
+	if s.ExecutionRevisionProof != "" && (s.ExecutionRevisionProof != executionRevisionProofV1 || s.RuntimeImage == "") {
+		return errors.New("executionRevisionProof requires v1 and a pinned runtimeImage")
 	}
 	if s.AppRegistryCA != "" {
 		if err := apppackage.AppendRegistryCA(x509.NewCertPool(), s.AppRegistryCA); err != nil {
@@ -158,6 +164,12 @@ func buildATEPlan(w Worker, p WorkerProfile, owner string) (ATEPlan, error) {
 	if p.Metadata.Namespace != w.Metadata.Namespace || p.Metadata.Name != w.Spec.Profile {
 		return ATEPlan{}, errors.New("WorkerProfile name and namespace must match the worker's profile reference")
 	}
+	if p.Spec.ExecutionRevisionProof != "" && w.Spec.AppPackage == "" {
+		return ATEPlan{}, errors.New("executionRevisionProof requires an app package")
+	}
+	if w.Spec.ProductionRelease != nil && p.Spec.ExecutionRevisionProof != executionRevisionProofV1 {
+		return ATEPlan{}, errors.New("production releases require executionRevisionProof v1")
+	}
 	container, err := workerContainer(w.Spec, p.Spec)
 	if err != nil {
 		return ATEPlan{}, err
@@ -175,17 +187,25 @@ func buildATEPlan(w Worker, p WorkerProfile, owner string) (ATEPlan, error) {
 	}
 	policy := p.Spec.policy()
 	identity, err := json.Marshal(struct {
-		Owner        string
-		WorkerPool   ObjectName
-		Architecture string
-		SandboxClass string
-		Template     *ate.ActorTemplate
-		Policy       *ate.EgressPolicy
-	}{owner, p.Spec.WorkerPool, p.Spec.Architecture, p.Spec.SandboxClass, template, policy})
+		Owner                  string
+		WorkerPool             ObjectName
+		Architecture           string
+		SandboxClass           string
+		Template               *ate.ActorTemplate
+		Policy                 *ate.EgressPolicy
+		ExecutionRevisionProof string                `json:",omitempty"`
+		ProductionRelease      *ProductionReleasePin `json:",omitempty"`
+	}{owner, p.Spec.WorkerPool, p.Spec.Architecture, p.Spec.SandboxClass, template, policy, p.Spec.ExecutionRevisionProof, w.Spec.ProductionRelease})
 	if err != nil {
 		return ATEPlan{}, err
 	}
 	sum := sha256.Sum256(identity)
+	revision := fmt.Sprintf("%x", sum)
+	if p.Spec.ExecutionRevisionProof != "" {
+		// The proof mode participates in the hash. The derived value is added after
+		// hashing so the execution revision does not depend on its own value.
+		container.Env = append(container.Env, &ate.EnvVar{Name: apppackage.ExecutionRevisionEnv, Value: revision})
+	}
 	name := fmt.Sprintf("wp-%s-%x", w.Metadata.Name, sum[:9])
 	template.Metadata = &ate.ResourceMetadata{Atespace: p.Spec.Atespace, Name: name}
 	actor := &ate.Actor{
@@ -193,7 +213,7 @@ func buildATEPlan(w Worker, p WorkerProfile, owner string) (ATEPlan, error) {
 		ActorTemplate: &ate.ObjectRef{Atespace: p.Spec.Atespace, Name: name},
 	}
 	route, err := buildRoute(w, owner, p.Spec.Atespace+"/"+name)
-	return ATEPlan{Revision: fmt.Sprintf("%x", sum), Template: template, Actor: actor, Policy: policy, Route: route}, err
+	return ATEPlan{Revision: revision, Template: template, Actor: actor, Policy: policy, Route: route}, err
 }
 
 func workerContainer(worker WorkerSpec, profile WorkerProfileSpec) (*ate.Container, error) {

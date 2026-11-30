@@ -19,13 +19,14 @@ type ATECluster interface {
 	Read(context.Context, ObjectName) (*Route, error)
 	Publish(context.Context, Route, *Route) error
 	CheckWorkerPool(context.Context, WorkerProfile) error
+	CheckPrivateProductionGateway(context.Context, GatewayRef, string) error
 	GatewayProgrammed(context.Context, GatewayRef) (bool, error)
 }
 
 type ATEDeployment struct {
 	Control       ate.ControlClient
 	Cluster       ATECluster
-	Ready         func(context.Context, *ate.ObjectRef) (bool, error)
+	Ready         func(ctx context.Context, actor *ate.ObjectRef, expectedRevision string) (bool, error)
 	PollInterval  time.Duration
 	WorkerOwner   *metav1.OwnerReference
 	BeforePublish func(context.Context) error
@@ -44,6 +45,16 @@ type ATEDeploymentResult struct {
 }
 
 func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (ATEDeploymentResult, error) {
+	pin := w.Spec.ProductionRelease
+	if pin != nil {
+		if d.WorkerOwner == nil {
+			return ATEDeploymentResult{}, errors.New("production releases require a controller-owned HTTPWorker")
+		}
+		p.Spec.WorkerPoolPin = &pin.WorkerPool
+		if err := d.Cluster.CheckPrivateProductionGateway(ctx, w.Spec.Trigger.Gateway, pin.GatewayUID); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+	}
 	plan, err := d.plan(w, p)
 	if err != nil {
 		return ATEDeploymentResult{}, err
@@ -71,7 +82,11 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 	if err := d.ensurePolicy(ctx, ref, plan.Policy, actor.GetStatus().GetState()); err != nil {
 		return ATEDeploymentResult{}, err
 	}
-	assignment, err := d.awaitReady(ctx, plan, p, ref, uid)
+	var expectedRevision string
+	if p.Spec.ExecutionRevisionProof != "" {
+		expectedRevision = plan.Revision
+	}
+	assignment, err := d.awaitReady(ctx, plan, p, ref, uid, expectedRevision)
 	if err != nil {
 		return ATEDeploymentResult{}, err
 	}
@@ -82,8 +97,25 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 	if currentTemplate.GetMetadata().GetUid() != templateUID || !matchesTemplate(plan.Template, currentTemplate) {
 		return ATEDeploymentResult{}, errors.New("ActorTemplate changed while the Actor was preparing")
 	}
+	if expectedRevision != "" {
+		currentActor, err := d.Control.GetActor(ctx, &ate.GetActorRequest{Actor: ref})
+		if err != nil {
+			return ATEDeploymentResult{}, fmt.Errorf("recheck Actor after confirming execution revision: %w", err)
+		}
+		if currentActor.GetMetadata().GetUid() != uid || !matchesActor(plan.Actor, currentActor) {
+			return ATEDeploymentResult{}, errors.New("Actor identity changed after confirming execution revision")
+		}
+	}
 	if d.BeforePublish != nil {
 		if err := d.BeforePublish(ctx); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+	}
+	if pin != nil {
+		if err := d.Cluster.CheckPrivateProductionGateway(ctx, w.Spec.Trigger.Gateway, pin.GatewayUID); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+		if err := d.Cluster.CheckWorkerPool(ctx, p); err != nil {
 			return ATEDeploymentResult{}, err
 		}
 	}
@@ -267,7 +299,7 @@ func (d ATEDeployment) ensurePolicy(ctx context.Context, ref *ate.ObjectRef, des
 	return nil
 }
 
-func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerProfile, ref *ate.ObjectRef, uid string) (*ate.WorkerAssignment, error) {
+func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerProfile, ref *ate.ObjectRef, uid, expectedRevision string) (*ate.WorkerAssignment, error) {
 	var assignment *ate.WorkerAssignment
 	err := d.wait(ctx, func() (bool, error) {
 		actual, err := d.Control.GetActor(ctx, &ate.GetActorRequest{Actor: ref})
@@ -292,7 +324,7 @@ func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerPro
 			if err := checkAssignment(assignment, p); err != nil {
 				return false, err
 			}
-			return d.Ready(ctx, ref)
+			return d.Ready(ctx, ref, expectedRevision)
 		default:
 			return false, fmt.Errorf("Actor entered %s", state)
 		}
@@ -322,34 +354,36 @@ func checkAssignment(a *ate.WorkerAssignment, p WorkerProfile) error {
 }
 
 func (d ATEDeployment) awaitRoute(ctx context.Context, route Route, gateway GatewayRef) error {
-	err := d.wait(ctx, func() (bool, error) {
-		current, err := d.Cluster.Read(ctx, route.Metadata.ObjectName)
-		if err != nil {
-			return false, err
-		}
-		if current == nil || !route.owns(*current) {
-			return false, errors.New("HTTPRoute disappeared or its ownership changed after publication")
-		}
-		if route.Metadata.UID != "" && (current.Metadata.UID != route.Metadata.UID ||
-			current.Metadata.Generation != route.Metadata.Generation) {
-			return false, errors.New("HTTPRoute identity or generation changed while waiting for acceptance")
-		}
-		patch, err := routePatch(route, current)
-		if err != nil {
-			return false, err
-		}
-		if len(patch) != 0 {
-			return false, errors.New("HTTPRoute target changed before acceptance")
-		}
-		if !current.acceptedBy(gateway) {
-			return false, nil
-		}
-		return d.Cluster.GatewayProgrammed(ctx, gateway)
-	})
+	err := d.wait(ctx, func() (bool, error) { return d.routeReady(ctx, route, gateway) })
 	if err != nil {
 		return fmt.Errorf("wait for HTTPRoute %s/%s and Gateway programming: %w", route.Metadata.Namespace, route.Metadata.Name, err)
 	}
 	return nil
+}
+
+func (d ATEDeployment) routeReady(ctx context.Context, route Route, gateway GatewayRef) (bool, error) {
+	current, err := d.Cluster.Read(ctx, route.Metadata.ObjectName)
+	if err != nil {
+		return false, err
+	}
+	if current == nil || !route.owns(*current) {
+		return false, errors.New("HTTPRoute disappeared or its ownership changed after publication")
+	}
+	if route.Metadata.UID != "" && (current.Metadata.UID != route.Metadata.UID ||
+		current.Metadata.Generation != route.Metadata.Generation) {
+		return false, errors.New("HTTPRoute identity or generation changed while waiting for acceptance")
+	}
+	patch, err := routePatch(route, current)
+	if err != nil {
+		return false, err
+	}
+	if len(patch) != 0 {
+		return false, errors.New("HTTPRoute target changed before acceptance")
+	}
+	if !current.acceptedBy(gateway) {
+		return false, nil
+	}
+	return d.Cluster.GatewayProgrammed(ctx, gateway)
 }
 
 func (d ATEDeployment) wait(ctx context.Context, check func() (bool, error)) error {

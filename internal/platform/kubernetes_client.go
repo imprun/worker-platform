@@ -78,6 +78,30 @@ func (k KubernetesClient) GatewayProgrammed(ctx context.Context, ref GatewayRef)
 	return gatewayProgrammed(data, ref)
 }
 
+// ProductionRouteReady verifies the same owned route the controller publishes.
+func (k KubernetesClient) ProductionRouteReady(ctx context.Context, worker Worker, profile WorkerProfile,
+	owner metav1.OwnerReference, executionRevision, actor, atespace string,
+) (bool, error) {
+	deployment := ATEDeployment{Cluster: k, WorkerOwner: &owner}
+	plan, err := deployment.plan(worker, profile)
+	if err != nil {
+		return false, err
+	}
+	if plan.Revision != executionRevision || plan.Actor.GetMetadata().GetName() != actor ||
+		plan.Actor.GetMetadata().GetAtespace() != atespace {
+		return false, fmt.Errorf("production status does not match the immutable execution plan")
+	}
+	return deployment.routeReady(ctx, plan.Route, worker.Spec.Trigger.Gateway)
+}
+
+func (k KubernetesClient) CheckPrivateProductionGateway(ctx context.Context, ref GatewayRef, uid string) error {
+	data, err := k.read(ctx, gatewaysResource, ref.ObjectName)
+	if err != nil {
+		return err
+	}
+	return checkPrivateProductionGateway(data, ref, uid)
+}
+
 func (k KubernetesClient) read(ctx context.Context, resource schema.GroupVersionResource, ref ObjectName) ([]byte, error) {
 	value, err := k.Client.Resource(resource).Namespace(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {

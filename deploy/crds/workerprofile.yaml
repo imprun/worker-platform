@@ -59,6 +59,10 @@ spec:
                   type: string
                   maxLength: 32768
                   description: Optional public PEM trust bundle for the HTTPS app registry.
+                executionRevisionProof:
+                  type: string
+                  enum: [v1]
+                  description: Require execution revision evidence from the pinned packaged-app runtime.
                 egress:
                   type: array
                   maxItems: 256

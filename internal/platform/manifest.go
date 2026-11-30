@@ -16,6 +16,7 @@ const DeploymentRetryAnnotation = "workerplatform.imprun.dev/deployment-retry"
 
 // WorkerAppSubmissionPendingAnnotation은 Run API가 최초 생성 응답을 확인하기 전 게시를 막는다.
 const WorkerAppSubmissionPendingAnnotation = "workerplatform.imprun.dev/worker-app-submission-pending"
+const PrivateProductionGatewayLabel = "workerplatform.imprun.dev/private-production"
 
 const WorkerAppProfilePinAnnotation = "workerplatform.imprun.dev/worker-app-profile-pin"
 
@@ -32,11 +33,27 @@ type ObjectName struct {
 }
 
 type WorkerSpec struct {
-	Profile    string      `yaml:"profile" json:"profile"`
-	Image      string      `yaml:"image,omitempty" json:"image,omitempty"`
-	AppPackage string      `yaml:"appPackage,omitempty" json:"appPackage,omitempty"`
-	Trigger    HTTPTrigger `yaml:"trigger" json:"trigger"`
-	JobEnabled bool        `yaml:"jobEnabled,omitempty" json:"jobEnabled,omitempty"`
+	Profile           string                `yaml:"profile" json:"profile"`
+	Image             string                `yaml:"image,omitempty" json:"image,omitempty"`
+	AppPackage        string                `yaml:"appPackage,omitempty" json:"appPackage,omitempty"`
+	Trigger           HTTPTrigger           `yaml:"trigger" json:"trigger"`
+	JobEnabled        bool                  `yaml:"jobEnabled,omitempty" json:"jobEnabled,omitempty"`
+	ProductionRelease *ProductionReleasePin `yaml:"productionRelease,omitempty" json:"productionRelease,omitempty"`
+}
+
+type ObjectPin struct {
+	UID        string `yaml:"uid" json:"uid"`
+	Generation int64  `yaml:"generation" json:"generation"`
+}
+
+func (p ObjectPin) Matches(uid string, generation int64) bool {
+	return p.UID != "" && p.UID == uid && p.Generation > 0 && p.Generation == generation
+}
+
+type ProductionReleasePin struct {
+	Profile    ObjectPin `yaml:"profile" json:"profile"`
+	WorkerPool ObjectPin `yaml:"workerPool" json:"workerPool"`
+	GatewayUID string    `yaml:"gatewayUid" json:"gatewayUid"`
 }
 
 type HTTPTrigger struct {
@@ -127,6 +144,12 @@ func (w Worker) Validate() error {
 	}
 	if t.Router.Port < 1 || t.Router.Port > 65535 {
 		return errors.New("spec.trigger.router.port must be between 1 and 65535")
+	}
+	if pin := w.Spec.ProductionRelease; pin != nil &&
+		(w.Spec.AppPackage == "" || w.Spec.JobEnabled || t.Path != "/invoke" || t.Gateway.Namespace != w.Metadata.Namespace ||
+			pin.Profile.UID == "" || pin.Profile.Generation < 1 || pin.WorkerPool.UID == "" ||
+			pin.WorkerPool.Generation < 1 || pin.GatewayUID == "") {
+		return errors.New("production release requires a packaged synchronous worker and pinned profile, pool and private Gateway")
 	}
 	return nil
 }

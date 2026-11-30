@@ -3,8 +3,11 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
+
+var ErrProductionPinChanged = errors.New("production resource differs from its approved pin")
 
 type Condition struct {
 	Type               string `json:"type"`
@@ -95,6 +98,7 @@ func checkWorkerPool(data []byte, profile WorkerProfile) error {
 		Metadata struct {
 			ObjectName
 			UID               string            `json:"uid"`
+			Generation        int64             `json:"generation"`
 			Labels            map[string]string `json:"labels"`
 			DeletionTimestamp *string           `json:"deletionTimestamp"`
 		} `json:"metadata"`
@@ -114,6 +118,9 @@ func checkWorkerPool(data []byte, profile WorkerProfile) error {
 		pool.Metadata.Labels[PoolIDLabel] != p.PoolID {
 		return fmt.Errorf("WorkerPool %s/%s does not match the profile's pool identity", p.WorkerPool.Namespace, p.WorkerPool.Name)
 	}
+	if pin := p.WorkerPoolPin; pin != nil && !pin.Matches(pool.Metadata.UID, pool.Metadata.Generation) {
+		return fmt.Errorf("%w: WorkerPool %s/%s", ErrProductionPinChanged, p.WorkerPool.Namespace, p.WorkerPool.Name)
+	}
 	if len(pool.Spec.SandboxClasses) != 1 || pool.Spec.SandboxClasses[0].Name != p.SandboxClass ||
 		pool.Spec.Template.NodeSelector["kubernetes.io/arch"] != p.Architecture {
 		return fmt.Errorf("WorkerPool %s/%s does not pin %s on %s", p.WorkerPool.Namespace, p.WorkerPool.Name, p.SandboxClass, p.Architecture)
@@ -127,6 +134,50 @@ func (k Kubernetes) GatewayProgrammed(ctx context.Context, ref GatewayRef) (bool
 		return false, fmt.Errorf("read Gateway: %w", err)
 	}
 	return gatewayProgrammed(data, ref)
+}
+
+func (k Kubernetes) CheckPrivateProductionGateway(ctx context.Context, ref GatewayRef, uid string) error {
+	data, err := k.command(ctx, ref.Namespace, nil, "get", "gateways.gateway.networking.k8s.io", ref.Name, "-o", "json")
+	if err != nil {
+		return err
+	}
+	return checkPrivateProductionGateway(data, ref, uid)
+}
+
+func checkPrivateProductionGateway(data []byte, ref GatewayRef, uid string) error {
+	var gateway struct {
+		Metadata struct {
+			ObjectName
+			UID               string            `json:"uid"`
+			Labels            map[string]string `json:"labels"`
+			DeletionTimestamp *string           `json:"deletionTimestamp"`
+		} `json:"metadata"`
+		Spec struct {
+			Listeners []struct {
+				Name          string `json:"name"`
+				Protocol      string `json:"protocol"`
+				Port          int    `json:"port"`
+				AllowedRoutes struct {
+					Namespaces struct {
+						From string `json:"from"`
+					} `json:"namespaces"`
+				} `json:"allowedRoutes"`
+			} `json:"listeners"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(data, &gateway); err != nil {
+		return err
+	}
+	if gateway.Metadata.ObjectName == ref.ObjectName && uid != "" && gateway.Metadata.UID == uid &&
+		gateway.Metadata.DeletionTimestamp == nil && gateway.Metadata.Labels[PrivateProductionGatewayLabel] == "true" {
+		for _, listener := range gateway.Spec.Listeners {
+			if listener.Name == ref.SectionName && listener.Protocol == "HTTPS" && listener.Port == 443 &&
+				listener.AllowedRoutes.Namespaces.From == "Same" {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: private Gateway listener", ErrProductionPinChanged)
 }
 
 func gatewayProgrammed(data []byte, ref GatewayRef) (bool, error) {

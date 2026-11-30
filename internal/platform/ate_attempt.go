@@ -78,7 +78,7 @@ func (d ATEDeployment) PrepareAttempt(ctx context.Context, revision JobRevision,
 	if err := d.ensurePolicy(ctx, ref, plan.Policy, actor.GetStatus().GetState()); err != nil {
 		return nil, err
 	}
-	return d.awaitReady(ctx, plan, revision.Profile, ref, uid)
+	return d.awaitReady(ctx, plan, revision.Profile, ref, uid, "")
 }
 
 func (d ATEDeployment) AttemptAssigned(ctx context.Context, ref *ate.ObjectRef, uid, workerPodUID string) (bool, error) {

@@ -37,16 +37,20 @@ func NewService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, t
 	if db == nil || kube == nil || target == nil {
 		return nil, errors.New("앱 저장소, Kubernetes 클라이언트와 개발 환경 설정이 필요합니다")
 	}
-	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	if err := initializeAppSchema(ctx, db); err != nil {
+		return nil, err
+	}
+	return &Service{db: db, kube: kube, target: target}, nil
+}
+
+func initializeAppSchema(ctx context.Context, db *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(489311756452904614)"); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, schemaSQL)
 		return err
-	}); err != nil {
-		return nil, err
-	}
-	return &Service{db: db, kube: kube, target: target}, nil
+	})
 }
 
 func (s *Service) Register(ctx context.Context, scope ProjectScope, input Registration) (App, error) {

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imprun/worker-platform/internal/apppackage"
 	ate "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -16,6 +18,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 func ateExample(t *testing.T) (Worker, WorkerProfile) {
@@ -65,6 +70,46 @@ func TestATERevisionUsesEffectiveExecutionSettings(t *testing.T) {
 	}
 }
 
+func TestATEExecutionRevisionProofUsesVersionedTemplate(t *testing.T) {
+	w, p := ateExample(t)
+	legacyImage, err := BuildATEPlan(w, p)
+	if err != nil || legacyImage.Template.GetMetadata().GetName() != "wp-echo-f73ef46dc9081ffc1f" {
+		t.Fatalf("legacy template identity changed: %v, %v", legacyImage.Template.GetMetadata(), err)
+	}
+	p.Spec.RuntimeImage = w.Spec.Image
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	if _, err := BuildATEPlan(w, p); err == nil {
+		t.Fatal("accepted execution proof from a standalone image")
+	}
+	w.Spec.Image = ""
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	proven, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(proven.Template.GetContainers()[0].GetEnv(), func(env *ate.EnvVar) bool {
+		return env.GetName() == apppackage.ExecutionRevisionEnv && env.GetValue() == proven.Revision
+	}) || !strings.Contains(string(proven.Route.Spec), proven.Actor.GetMetadata().GetName()) {
+		t.Fatal("execution revision was not bound to the routed template")
+	}
+	p.Spec.ExecutionRevisionProof = ""
+	legacy, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Template.GetMetadata().GetName() == proven.Template.GetMetadata().GetName() ||
+		len(legacy.Template.GetContainers()[0].GetEnv()) != 1 {
+		t.Fatal("proof reused or mutated the legacy packaged template")
+	}
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	p.Spec.PoolID = "different-approved-pool"
+	another, err := BuildATEPlan(w, p)
+	if err != nil || another.Revision == proven.Revision {
+		t.Fatalf("same package on a different pool shared an execution revision: %q, %v", another.Revision, err)
+	}
+}
+
 func TestATEDirectDeploymentGatesRouteAndReusesRevisions(t *testing.T) {
 	w, p := ateExample(t)
 	control := &ateFixture{
@@ -77,7 +122,10 @@ func TestATEDirectDeploymentGatesRouteAndReusesRevisions(t *testing.T) {
 	failProbe := false
 	d := ATEDeployment{
 		Control: control, Cluster: cluster, PollInterval: time.Millisecond,
-		Ready: func(context.Context, *ate.ObjectRef) (bool, error) {
+		Ready: func(_ context.Context, _ *ate.ObjectRef, revision string) (bool, error) {
+			if revision != "" {
+				t.Fatalf("legacy deployments must not require runtime proof: %s", revision)
+			}
 			if failProbe {
 				return false, probeError
 			}
@@ -202,6 +250,57 @@ func TestATEInitialPublicationFailureLeavesRouteUnconfirmed(t *testing.T) {
 	cluster.route = nil
 	if err := deployment.restorePreviousRoute(t.Context(), Route{Metadata: RouteMetadata{ObjectName: w.Metadata}}, nil); err != nil {
 		t.Fatalf("이전 라우트가 없던 상태를 확인하지 못했습니다: %v", err)
+	}
+}
+
+func TestATEExecutionProofGatesRoutePublication(t *testing.T) {
+	w, p := ateExample(t)
+	p.Spec.RuntimeImage = w.Spec.Image
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	w.Spec.Image = ""
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	plan, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway}
+	probeErr := errors.New("unexpected execution revision")
+	reported := ""
+	changeActor := false
+	control := &ateFixture{
+		templates: map[string]*ate.ActorTemplate{},
+		actors:    map[string]*ate.Actor{},
+		policies:  map[string]*ate.EgressPolicy{},
+	}
+	deployment := ATEDeployment{
+		Control: control,
+		Cluster: cluster, PollInterval: time.Millisecond,
+		Ready: func(_ context.Context, ref *ate.ObjectRef, revision string) (bool, error) {
+			if !proto.Equal(ref, objectRef(plan.Actor.GetMetadata())) || revision != plan.Revision {
+				t.Fatalf("probe targeted the wrong Actor or execution revision: %v %s", ref, revision)
+			}
+			if revision != reported {
+				return false, probeErr
+			}
+			if changeActor {
+				control.actors[ref.GetName()].Metadata.Uid = "replacement-actor"
+			}
+			return true, nil
+		},
+	}
+	if _, err := deployment.Deploy(t.Context(), w, p); !errors.Is(err, probeErr) || cluster.publications != 0 {
+		t.Fatalf("unverified execution published a route: %d, %v", cluster.publications, err)
+	}
+	reported = plan.Revision
+	changeActor = true
+	if _, err := deployment.Deploy(t.Context(), w, p); err == nil || cluster.publications != 0 {
+		t.Fatalf("an Actor replaced during the proof probe published a route: %d, %v", cluster.publications, err)
+	}
+	changeActor = false
+	result, err := deployment.Deploy(t.Context(), w, p)
+	if err != nil || result.Revision != reported || result.ActorUID == "" || cluster.publications != 1 {
+		t.Fatalf("proof did not publish the selected revision: %+v, %v", result, err)
 	}
 }
 
@@ -365,7 +464,7 @@ func testATEDeployment(cluster *ateClusterFixture) ATEDeployment {
 			policies:  map[string]*ate.EgressPolicy{},
 		},
 		Cluster: cluster, PollInterval: time.Millisecond,
-		Ready: func(context.Context, *ate.ObjectRef) (bool, error) { return true, nil },
+		Ready: func(context.Context, *ate.ObjectRef, string) (bool, error) { return true, nil },
 	}
 }
 
@@ -380,6 +479,9 @@ type ateClusterFixture struct {
 }
 
 func (*ateClusterFixture) CheckWorkerPool(context.Context, WorkerProfile) error { return nil }
+func (*ateClusterFixture) CheckPrivateProductionGateway(context.Context, GatewayRef, string) error {
+	return nil
+}
 func (f *ateClusterFixture) GatewayProgrammed(_ context.Context, gateway GatewayRef) (bool, error) {
 	f.lastGateway = gateway
 	err := f.gatewayErrors[f.publications]
@@ -391,6 +493,58 @@ func (f *ateClusterFixture) Read(context.Context, ObjectName) (*Route, error) {
 	}
 	observed := f.observe(*f.route)
 	return &observed, nil
+}
+
+func TestProductionRouteRequiresThePinnedActorAndCurrentOwnedRoute(t *testing.T) {
+	w, p := ateExample(t)
+	p.Spec.RuntimeImage, w.Spec.Image = w.Spec.Image, ""
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	w.Spec.ProductionRelease = &ProductionReleasePin{
+		Profile: ObjectPin{UID: "profile", Generation: 1}, WorkerPool: ObjectPin{UID: "pool", Generation: 1},
+		GatewayUID: "gateway",
+	}
+	owner := metav1.OwnerReference{APIVersion: "workerplatform.imprun.dev/v1alpha3", Kind: "HTTPWorker",
+		Name: w.Metadata.Name, UID: "prod-worker-uid"}
+	plan, err := (ATEDeployment{WorkerOwner: &owner}).plan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := w.Spec.Trigger.Gateway
+	gateway := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": GatewayAPI + "/v1", "kind": "Gateway",
+		"metadata": map[string]any{"name": ref.Name, "namespace": ref.Namespace, "uid": "gateway", "generation": int64(1)},
+		"status":   map[string]any{"conditions": []any{map[string]any{"type": "Programmed", "status": "True", "observedGeneration": int64(1)}}},
+	}}
+	plan.Route.Metadata.UID, plan.Route.Metadata.Generation = "route-uid", 2
+	for _, observed := range []int64{1, 2} {
+		plan.Route.Status = &RouteStatus{Parents: []RouteParentStatus{{
+			ParentRef: RouteParentRef{Name: ref.Name, Namespace: ref.Namespace, SectionName: ref.SectionName},
+			Conditions: []Condition{{Type: "Accepted", Status: "True", ObservedGeneration: observed},
+				{Type: "ResolvedRefs", Status: "True", ObservedGeneration: observed}},
+		}}}
+		var route unstructured.Unstructured
+		if data, err := json.Marshal(plan.Route); err != nil {
+			t.Fatal(err)
+		} else if err := route.UnmarshalJSON(data); err != nil {
+			t.Fatal(err)
+		}
+		client := fake.NewSimpleDynamicClient(runtime.NewScheme(), &route)
+		if err := client.Tracker().Create(gatewaysResource, gateway, ref.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		cluster := KubernetesClient{Client: client}
+		got, err := cluster.ProductionRouteReady(t.Context(), w, p, owner, plan.Revision,
+			plan.Actor.GetMetadata().GetName(), plan.Actor.GetMetadata().GetAtespace())
+		if err != nil || got != (observed == 2) {
+			t.Fatalf("wrong route status for generation %d: %v %v", observed, got, err)
+		}
+		if ready, err := cluster.ProductionRouteReady(t.Context(), w, p, owner, plan.Revision,
+			"other-actor", plan.Actor.GetMetadata().GetAtespace()); err == nil || ready {
+			t.Fatalf("unrelated Actor reported ready: %v %v", ready, err)
+		}
+	}
 }
 func (f *ateClusterFixture) Publish(_ context.Context, route Route, _ *Route) error {
 	f.publications++

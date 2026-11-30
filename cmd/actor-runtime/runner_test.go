@@ -72,6 +72,9 @@ func TestAttemptInvokesEcho(t *testing.T) {
 }
 
 func TestInvokeRecordsAndReturnsJSON(t *testing.T) {
+	const executionRevision = "3333333333333333333333333333333333333333333333333333333333333333"
+	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	t.Setenv(apppackage.ExecutionRevisionEnv, executionRevision)
 	dir := t.TempDir()
 	entrypoint := filepath.Join(dir, "json-echo.exe")
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-o", entrypoint, "../../examples/echo/json-app")
@@ -79,10 +82,15 @@ func TestInvokeRecordsAndReturnsJSON(t *testing.T) {
 		t.Fatalf("build JSON Echo: %v\n%s", err, output)
 	}
 	runner := appRunner{apppackage.Installed{Dir: dir, Entrypoint: entrypoint}}
+	for _, env := range runner.command(t.Context()).Env {
+		if strings.HasPrefix(env, apppackage.ExecutionRevisionEnv+"=") {
+			t.Fatal("runtime execution evidence leaked into the app environment")
+		}
+	}
 	if err := runner.command(t.Context(), "--check").Run(); err != nil {
 		t.Fatalf("check JSON Echo journal: %v", err)
 	}
-	server := httptest.NewServer(runner.routes())
+	server := httptest.NewServer(withExecutionEvidence(runner.routes(), digest, executionRevision))
 	defer server.Close()
 	invoke := func(body string) (int, string) {
 		t.Helper()
@@ -93,11 +101,15 @@ func TestInvokeRecordsAndReturnsJSON(t *testing.T) {
 			t.Fatal(err)
 		}
 		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set(apppackage.ExecutionRevisionHeader, "caller-controlled")
 		response, err := server.Client().Do(request)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer response.Body.Close()
+		if got := response.Header.Values(apppackage.ExecutionRevisionHeader); len(got) != 1 || got[0] != executionRevision {
+			t.Fatalf("response execution revision does not come from the runtime: %v", got)
+		}
 		data, err := io.ReadAll(response.Body)
 		if err != nil {
 			t.Fatal(err)
@@ -106,7 +118,8 @@ func TestInvokeRecordsAndReturnsJSON(t *testing.T) {
 	}
 
 	tests := []struct{ input, want string }{
-		{input: `{"hello":"world"}`, want: `{"hello":"world"}`},
+		{input: `{"X-Imprun-Worker-Execution-Revision":"app-controlled"}`,
+			want: `{"X-Imprun-Worker-Execution-Revision":"app-controlled"}`},
 		{
 			input: " {\n  \"number\": 9007199254740993, \"items\": [true, null, {\"name\": \"에코\"}]\n}\n",
 			want:  `{"number":9007199254740993,"items":[true,null,{"name":"에코"}]}`,
@@ -163,9 +176,9 @@ func TestAppOutputBoundAppliesToCopiedStreams(t *testing.T) {
 func TestPackageDigestIdentifiesInvokeResponse(t *testing.T) {
 	const digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	const reply = `{"hello":"world"}`
-	handler := withPackageDigest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := withExecutionEvidence(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(reply))
-	}), digest)
+	}), digest, "")
 	for _, path := range []string{"/invoke", "/attempt"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(reply))
@@ -177,6 +190,37 @@ func TestPackageDigestIdentifiesInvokeResponse(t *testing.T) {
 		}
 		if got := w.Header().Get("X-Imprun-Worker-Package-Digest"); w.Code != http.StatusOK || got != want || w.Body.String() != reply {
 			t.Fatalf("%s의 응답이 예상과 다릅니다: %d %q %s", path, w.Code, got, w.Body)
+		}
+		if w.Header().Get(apppackage.ExecutionRevisionHeader) != "" {
+			t.Fatal("unexpected execution header on a legacy runtime")
+		}
+	}
+}
+
+func TestRunRejectsMalformedExecutionRevision(t *testing.T) {
+	t.Setenv(apppackage.ExecutionRevisionEnv, "arbitrary-identity")
+	if err := run(t.Context(), ":0"); err == nil || !strings.Contains(err.Error(), apppackage.ExecutionRevisionEnv) {
+		t.Fatalf("runtime accepted an unrecognized execution revision: %v", err)
+	}
+}
+
+func TestExecutionRevisionIsEmittedOnReadyProbe(t *testing.T) {
+	const revision = "3333333333333333333333333333333333333333333333333333333333333333"
+	handler := withExecutionEvidence(appRunner{}.routes(), "sha256:fixture", revision)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{path: "/readyz", want: revision},
+		{path: "/healthz"},
+	} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if got := w.Header().Get(apppackage.ExecutionRevisionHeader); w.Code != http.StatusOK || got != tc.want {
+			t.Fatalf("%s returned status %d and execution revision %q", tc.path, w.Code, got)
+		}
+		if got := w.Header().Get("X-Imprun-Worker-Package-Digest"); got != "" {
+			t.Fatalf("%s returned an invocation digest: %q", tc.path, got)
 		}
 	}
 }
