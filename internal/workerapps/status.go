@@ -85,6 +85,10 @@ func (target DevelopmentTarget) ReadDevelopment(ctx context.Context, client dyna
 	}
 	attempt := DeploymentAttempt{Generation: worker.GetGeneration(), AppPackage: pkg, Profile: profile, State: "queued"}
 	condition := meta.FindStatusCondition(status.Conditions, "Ready")
+	if condition != nil && condition.Reason == "RouteRecoveryUnconfirmed" {
+		// A newly queued generation does not confirm the previously published route.
+		attempt.Reason = condition.Reason
+	}
 	if status.ObservedGeneration == attempt.Generation && condition != nil && condition.ObservedGeneration == attempt.Generation {
 		attempt.AppPackage = status.ObservedAppPackage
 		if attempt.AppPackage == "" {

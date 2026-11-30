@@ -130,29 +130,78 @@ func TestATEDirectDeploymentGatesRouteAndReusesRevisions(t *testing.T) {
 }
 
 func TestATEFailedGatewayConfirmationRestoresActiveRoute(t *testing.T) {
+	for _, name := range []string{"candidate ACK fails", "candidate publish reply lost", "rollback Gateway fails", "rollback route replaced"} {
+		t.Run(name, func(t *testing.T) {
+			w, p := ateExample(t)
+			cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway}
+			deployment := testATEDeployment(cluster)
+			if _, err := deployment.Deploy(t.Context(), w, p); err != nil {
+				t.Fatal(err)
+			}
+			previous := string(cluster.route.Spec)
+			w.Spec.Image = strings.Replace(w.Spec.Image, strings.Repeat("1", 64), strings.Repeat("2", 64), 1)
+			candidateError := errors.New("후보 게시 확인 실패")
+			rollbackError := errors.New("복구 Gateway 확인 실패")
+			cluster.gatewayErrors = map[int]error{2: candidateError}
+			if name == "candidate publish reply lost" {
+				cluster.publishErrors = map[int]error{2: candidateError}
+				// A release can move to another Gateway. Rollback must check the original listener.
+				w.Spec.Trigger.Gateway.Name = "new-gateway"
+			}
+			if name == "rollback Gateway fails" {
+				cluster.gatewayErrors[3] = rollbackError
+			}
+			rollbackReads := 0
+			cluster.observe = func(current Route) Route {
+				if current.Metadata.Generation == 3 {
+					rollbackReads++
+					if name == "rollback route replaced" {
+						current.Metadata.UID = "different-http-route"
+					}
+					if rollbackReads == 1 && name != "rollback route replaced" {
+						// Old ACKs remain until the Gateway controller observes the restored spec.
+						stale := *current.Status
+						stale.Parents = slices.Clone(stale.Parents)
+						stale.Parents[0].Conditions = slices.Clone(stale.Parents[0].Conditions)
+						for i := range stale.Parents[0].Conditions {
+							stale.Parents[0].Conditions[i].ObservedGeneration = 2
+						}
+						current.Status = &stale
+					}
+				}
+				return current
+			}
+			_, err := deployment.Deploy(t.Context(), w, p)
+			if !errors.Is(err, candidateError) {
+				t.Fatalf("후보 게시 오류가 누락되었습니다: %v", err)
+			}
+			wantUnconfirmed := name == "rollback Gateway fails" || name == "rollback route replaced"
+			if errors.Is(err, ErrRouteRecoveryUnconfirmed) != wantUnconfirmed ||
+				(name == "rollback Gateway fails" && !errors.Is(err, rollbackError)) {
+				t.Fatalf("경로 복구 여부가 예상과 다릅니다: %v", err)
+			}
+			if string(cluster.route.Spec) != previous || cluster.publications != 3 {
+				t.Fatalf("이전 배포 복구가 수행되지 않았습니다: %d", cluster.publications)
+			}
+			if !wantUnconfirmed && (rollbackReads < 2 || cluster.lastGateway != cluster.gateway) {
+				t.Fatalf("이전 Gateway와 복구 세대의 응답을 확인하지 않았습니다: %d, %+v", rollbackReads, cluster.lastGateway)
+			}
+		})
+	}
+}
+
+func TestATEInitialPublicationFailureLeavesRouteUnconfirmed(t *testing.T) {
 	w, p := ateExample(t)
-	control := &ateFixture{
-		templates: map[string]*ate.ActorTemplate{},
-		actors:    map[string]*ate.Actor{},
-		policies:  map[string]*ate.EgressPolicy{},
+	failure := errors.New("최초 게이트웨이 확인 실패")
+	cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway, gatewayErrors: map[int]error{1: failure}}
+	deployment := testATEDeployment(cluster)
+	result, err := deployment.Deploy(t.Context(), w, p)
+	if !errors.Is(err, failure) || !errors.Is(err, ErrRouteRecoveryUnconfirmed) || result.ActorUID != "" {
+		t.Fatalf("최초 배포 실패를 확인된 리비전으로 보고했습니다: %+v, %v", result, err)
 	}
-	cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway}
-	deployment := ATEDeployment{
-		Control: control, Cluster: cluster, PollInterval: time.Millisecond,
-		Ready: func(context.Context, *ate.ObjectRef) (bool, error) { return true, nil },
-	}
-	if _, err := deployment.Deploy(t.Context(), w, p); err != nil {
-		t.Fatal(err)
-	}
-	previous := string(cluster.route.Spec)
-	w.Spec.Image = strings.Replace(w.Spec.Image, strings.Repeat("1", 64), strings.Repeat("2", 64), 1)
-	confirmationErr := errors.New("Gateway 확인 실패")
-	cluster.programmedError = confirmationErr
-	if _, err := deployment.Deploy(t.Context(), w, p); !errors.Is(err, confirmationErr) {
-		t.Fatalf("Gateway 확인 오류를 예상했습니다: %v", err)
-	}
-	if string(cluster.route.Spec) != previous || cluster.publications != 3 {
-		t.Fatalf("이전 배포 복구가 수행되지 않았습니다: %d", cluster.publications)
+	cluster.route = nil
+	if err := deployment.restorePreviousRoute(t.Context(), Route{Metadata: RouteMetadata{ObjectName: w.Metadata}}, nil); err != nil {
+		t.Fatalf("이전 라우트가 없던 상태를 확인하지 못했습니다: %v", err)
 	}
 }
 
@@ -174,8 +223,8 @@ func TestATERouteRestoreDoesNotOverwriteLaterPublication(t *testing.T) {
 	competing.Metadata.Generation = 3
 	cluster := &ateClusterFixture{route: &competing}
 	deployment := ATEDeployment{Cluster: cluster}
-	if err := deployment.restorePreviousRoute(t.Context(), candidate.Route, &previous.Route); err != nil {
-		t.Fatal(err)
+	if err := deployment.restorePreviousRoute(t.Context(), candidate.Route, &previous.Route); !errors.Is(err, ErrRouteRecoveryUnconfirmed) {
+		t.Fatalf("이후 게시가 있어 이전 라우트 복구가 확인되지 않아야 합니다: %v", err)
 	}
 	if cluster.publications != 0 {
 		t.Fatal("실패한 배포의 복구가 이후 세대를 덮어썼습니다")
@@ -308,21 +357,45 @@ func (f *ateFixture) ResumeActor(_ context.Context, r *ate.ResumeActorRequest, _
 	return &ate.ResumeActorResponse{Actor: proto.CloneOf(value), Resumed: true}, nil
 }
 
+func testATEDeployment(cluster *ateClusterFixture) ATEDeployment {
+	return ATEDeployment{
+		Control: &ateFixture{
+			templates: map[string]*ate.ActorTemplate{},
+			actors:    map[string]*ate.Actor{},
+			policies:  map[string]*ate.EgressPolicy{},
+		},
+		Cluster: cluster, PollInterval: time.Millisecond,
+		Ready: func(context.Context, *ate.ObjectRef) (bool, error) { return true, nil },
+	}
+}
+
 type ateClusterFixture struct {
-	gateway         GatewayRef
-	route           *Route
-	publications    int
-	programmedError error
+	gateway       GatewayRef
+	lastGateway   GatewayRef
+	route         *Route
+	publications  int
+	gatewayErrors map[int]error
+	publishErrors map[int]error
+	observe       func(Route) Route
 }
 
 func (*ateClusterFixture) CheckWorkerPool(context.Context, WorkerProfile) error { return nil }
-func (f *ateClusterFixture) GatewayProgrammed(context.Context, GatewayRef) (bool, error) {
-	return f.programmedError == nil, f.programmedError
+func (f *ateClusterFixture) GatewayProgrammed(_ context.Context, gateway GatewayRef) (bool, error) {
+	f.lastGateway = gateway
+	err := f.gatewayErrors[f.publications]
+	return err == nil, err
 }
-func (f *ateClusterFixture) Read(context.Context, ObjectName) (*Route, error) { return f.route, nil }
+func (f *ateClusterFixture) Read(context.Context, ObjectName) (*Route, error) {
+	if f.observe == nil || f.route == nil {
+		return f.route, nil
+	}
+	observed := f.observe(*f.route)
+	return &observed, nil
+}
 func (f *ateClusterFixture) Publish(_ context.Context, route Route, _ *Route) error {
 	f.publications++
 	generation := int64(f.publications)
+	route.Metadata.UID = "route"
 	route.Metadata.Generation = generation
 	route.Status = &RouteStatus{Parents: []RouteParentStatus{{
 		ParentRef: RouteParentRef{Name: f.gateway.Name, Namespace: f.gateway.Namespace, SectionName: f.gateway.SectionName},
@@ -332,5 +405,5 @@ func (f *ateClusterFixture) Publish(_ context.Context, route Route, _ *Route) er
 		},
 	}}}
 	f.route = &route
-	return nil
+	return f.publishErrors[f.publications]
 }

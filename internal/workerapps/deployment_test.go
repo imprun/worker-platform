@@ -144,13 +144,14 @@ func TestDevelopmentDeployment(t *testing.T) {
 			t.Fatal(err)
 		}
 		current.SetGeneration(2)
+		readyCondition := map[string]any{
+			"type": "Ready", "status": "False", "observedGeneration": int64(2),
+			"reason": "DeploymentPending", "lastTransitionTime": "2026-11-25T00:00:00Z",
+		}
 		current.Object["status"] = map[string]any{
 			"observedGeneration": int64(2), "observedAppPackage": repository + "@" + replacement.Digest,
-			"active": map[string]any{"generation": int64(1), "revision": "v1", "appPackage": repository + "@" + digest},
-			"conditions": []any{map[string]any{
-				"type": "Ready", "status": "False", "observedGeneration": int64(2),
-				"reason": "DeploymentPending", "lastTransitionTime": "2026-11-25T00:00:00Z",
-			}},
+			"active":     map[string]any{"generation": int64(1), "revision": "v1", "appPackage": repository + "@" + digest},
+			"conditions": []any{readyCondition},
 		}
 		if _, err := workers.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
@@ -165,6 +166,16 @@ func TestDevelopmentDeployment(t *testing.T) {
 			got.LatestAttempt.State != "failed" || got.LatestAttempt.AppPackage != repository+"@"+replacement.Digest {
 			t.Fatalf("활성 배포와 실패한 시도의 응답을 확인하세요: %+v", got)
 		}
+		current.SetGeneration(3)
+		readyCondition["reason"] = "RouteRecoveryUnconfirmed"
+		if _, err := workers.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		got, err = target.ReadDevelopment(ctx, client, "org", "project", "app")
+		if err != nil || got.Active == nil || got.LatestAttempt.State != "queued" || got.LatestAttempt.Reason != "RouteRecoveryUnconfirmed" {
+			t.Fatalf("새 배포의 대기 중에 확인되지 않은 경로를 사용하도록 표시했습니다: %+v, %v", got, err)
+		}
+		current.SetGeneration(2)
 		unstructured.RemoveNestedField(current.Object, "status")
 		if _, err := workers.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
