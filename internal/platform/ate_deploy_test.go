@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -17,6 +18,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 func ateExample(t *testing.T) (Worker, WorkerProfile) {
@@ -411,8 +415,63 @@ type ateClusterFixture struct {
 }
 
 func (*ateClusterFixture) CheckWorkerPool(context.Context, WorkerProfile) error { return nil }
+func (*ateClusterFixture) CheckPrivateProductionGateway(context.Context, GatewayRef, string) error {
+	return nil
+}
 func (f *ateClusterFixture) GatewayProgrammed(context.Context, GatewayRef) (bool, error) {
 	return f.programmedError == nil, f.programmedError
+}
+
+func TestProductionRouteRequiresThePinnedActorAndCurrentOwnedRoute(t *testing.T) {
+	w, p := ateExample(t)
+	p.Spec.RuntimeImage, w.Spec.Image = w.Spec.Image, ""
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	w.Spec.ProductionRelease = &ProductionReleasePin{
+		Profile: ObjectPin{UID: "profile", Generation: 1}, WorkerPool: ObjectPin{UID: "pool", Generation: 1},
+		GatewayUID: "gateway",
+	}
+	owner := metav1.OwnerReference{APIVersion: "workerplatform.imprun.dev/v1alpha3", Kind: "HTTPWorker",
+		Name: w.Metadata.Name, UID: "prod-worker-uid"}
+	plan, err := (ATEDeployment{WorkerOwner: &owner}).plan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := w.Spec.Trigger.Gateway
+	gateway := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": GatewayAPI + "/v1", "kind": "Gateway",
+		"metadata": map[string]any{"name": ref.Name, "namespace": ref.Namespace, "uid": "gateway", "generation": int64(1)},
+		"status":   map[string]any{"conditions": []any{map[string]any{"type": "Programmed", "status": "True", "observedGeneration": int64(1)}}},
+	}}
+	plan.Route.Metadata.UID, plan.Route.Metadata.Generation = "route-uid", 2
+	for _, observed := range []int64{1, 2} {
+		plan.Route.Status = &RouteStatus{Parents: []RouteParentStatus{{
+			ParentRef: RouteParentRef{Name: ref.Name, Namespace: ref.Namespace, SectionName: ref.SectionName},
+			Conditions: []Condition{{Type: "Accepted", Status: "True", ObservedGeneration: observed},
+				{Type: "ResolvedRefs", Status: "True", ObservedGeneration: observed}},
+		}}}
+		var route unstructured.Unstructured
+		if data, err := json.Marshal(plan.Route); err != nil {
+			t.Fatal(err)
+		} else if err := route.UnmarshalJSON(data); err != nil {
+			t.Fatal(err)
+		}
+		client := fake.NewSimpleDynamicClient(runtime.NewScheme(), &route)
+		if err := client.Tracker().Create(gatewaysResource, gateway, ref.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		cluster := KubernetesClient{Client: client}
+		got, err := cluster.ProductionRouteReady(t.Context(), w, p, owner, plan.Revision,
+			plan.Actor.GetMetadata().GetName(), plan.Actor.GetMetadata().GetAtespace())
+		if err != nil || got != (observed == 2) {
+			t.Fatalf("wrong route status for generation %d: %v %v", observed, got, err)
+		}
+		if ready, err := cluster.ProductionRouteReady(t.Context(), w, p, owner, plan.Revision,
+			"other-actor", plan.Actor.GetMetadata().GetAtespace()); err == nil || ready {
+			t.Fatalf("unrelated Actor reported ready: %v %v", ready, err)
+		}
+	}
 }
 func (f *ateClusterFixture) Read(context.Context, ObjectName) (*Route, error) { return f.route, nil }
 func (f *ateClusterFixture) Publish(_ context.Context, route Route, _ *Route) error {

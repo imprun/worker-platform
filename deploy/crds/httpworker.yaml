@@ -37,12 +37,33 @@ spec:
               x-kubernetes-validations:
                 - rule: "has(self.image) != has(self.appPackage)"
                   message: Set exactly one of image and appPackage.
+                - rule: "has(self.productionRelease) == has(oldSelf.productionRelease)"
+                  message: A worker cannot change its release type.
+                - rule: "!has(oldSelf.productionRelease) || self == oldSelf"
+                  message: Production worker release specifications are immutable.
               properties:
                 profile:
                   type: string
                   pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
                 jobEnabled:
                   type: boolean
+                productionRelease:
+                  type: object
+                  required: [profile, workerPool, gatewayUid]
+                  properties:
+                    gatewayUid: {type: string, minLength: 1, maxLength: 128}
+                    profile:
+                      type: object
+                      required: [uid, generation]
+                      properties:
+                        uid: {type: string, minLength: 1, maxLength: 128}
+                        generation: {type: integer, format: int64, minimum: 1}
+                    workerPool:
+                      type: object
+                      required: [uid, generation]
+                      properties:
+                        uid: {type: string, minLength: 1, maxLength: 128}
+                        generation: {type: integer, format: int64, minimum: 1}
                 image:
                   type: string
                   maxLength: 512

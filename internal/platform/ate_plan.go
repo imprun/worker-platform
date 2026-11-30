@@ -41,6 +41,7 @@ type WorkerProfileSpec struct {
 	RuntimeImage           string       `yaml:"runtimeImage,omitempty" json:"runtimeImage,omitempty"`
 	AppRegistryCA          string       `yaml:"appRegistryCA,omitempty" json:"appRegistryCA,omitempty"`
 	ExecutionRevisionProof string       `yaml:"executionRevisionProof,omitempty" json:"executionRevisionProof,omitempty"`
+	WorkerPoolPin          *ObjectPin   `yaml:"-" json:"-"`
 }
 
 type EgressRule struct {
@@ -166,6 +167,9 @@ func buildATEPlan(w Worker, p WorkerProfile, owner string) (ATEPlan, error) {
 	if p.Spec.ExecutionRevisionProof != "" && w.Spec.AppPackage == "" {
 		return ATEPlan{}, errors.New("executionRevisionProof requires an app package")
 	}
+	if w.Spec.ProductionRelease != nil && p.Spec.ExecutionRevisionProof != executionRevisionProofV1 {
+		return ATEPlan{}, errors.New("production releases require executionRevisionProof v1")
+	}
 	container, err := workerContainer(w.Spec, p.Spec)
 	if err != nil {
 		return ATEPlan{}, err
@@ -189,8 +193,9 @@ func buildATEPlan(w Worker, p WorkerProfile, owner string) (ATEPlan, error) {
 		SandboxClass           string
 		Template               *ate.ActorTemplate
 		Policy                 *ate.EgressPolicy
-		ExecutionRevisionProof string `json:",omitempty"`
-	}{owner, p.Spec.WorkerPool, p.Spec.Architecture, p.Spec.SandboxClass, template, policy, p.Spec.ExecutionRevisionProof})
+		ExecutionRevisionProof string                `json:",omitempty"`
+		ProductionRelease      *ProductionReleasePin `json:",omitempty"`
+	}{owner, p.Spec.WorkerPool, p.Spec.Architecture, p.Spec.SandboxClass, template, policy, p.Spec.ExecutionRevisionProof, w.Spec.ProductionRelease})
 	if err != nil {
 		return ATEPlan{}, err
 	}

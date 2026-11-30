@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imprun/worker-platform/internal/apppackage"
 	"github.com/imprun/worker-platform/internal/platform"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -211,6 +212,9 @@ func (c Controller) reconcile(ctx context.Context, name string) error {
 	if err != nil {
 		return c.reject(ctx, worker, profile, "InvalidProfile", err)
 	}
+	if pin := w.Spec.ProductionRelease; pin != nil && !pin.Profile.Matches(string(profile.GetUID()), profile.GetGeneration()) {
+		return c.reject(ctx, worker, profile, "ProductionProfileChanged", errors.New("production WorkerProfile no longer matches the release"))
+	}
 	if err := c.record(ctx, worker, profile, "Preparing", "Waiting for Actor readiness and HTTPRoute acceptance", nil); err != nil {
 		return err
 	}
@@ -230,6 +234,9 @@ func (c Controller) reconcile(ctx context.Context, name string) error {
 		reason := "DeploymentPending"
 		if errors.Is(err, platform.ErrRouteRecoveryUnconfirmed) {
 			reason = "RouteRecoveryUnconfirmed"
+		}
+		if w.Spec.ProductionRelease != nil && errors.Is(err, apppackage.ErrExecutionRevisionUnconfirmed) {
+			reason = "ProductionRevisionRejected"
 		}
 		return errors.Join(err, c.record(ctx, worker, profile, reason, err.Error(), nil))
 	}
