@@ -28,6 +28,14 @@ import (
 
 type productionTestAPI struct{ calls int }
 
+func (api *productionTestAPI) Target(_ context.Context, appID string) (ProductionReleaseTarget, error) {
+	api.calls++
+	return ProductionReleaseTarget{
+		OrganizationID: "org", ProjectID: "project", AppID: appID,
+		AssignmentID: "approved", TargetRevision: strings.Repeat("1", 64),
+	}, nil
+}
+
 func (api *productionTestAPI) Prepare(context.Context, string, string, ProductionReleaseRequest) (ProductionReleaseStatus, error) {
 	api.calls++
 	return ProductionReleaseStatus{ReleaseID: "wpr-example", State: releasePreparing}, nil
@@ -67,6 +75,70 @@ func TestProductionReleaseHandlerRequiresServicePrincipalAndExactProject(t *test
 	}
 	if api.calls != 1 {
 		t.Fatalf("unexpected production service calls: %d", api.calls)
+	}
+}
+
+func TestProductionReleaseTargetHandlerReturnsOnlyScopedSelection(t *testing.T) {
+	token := strings.Repeat("x", 32)
+	api := &productionTestAPI{}
+	handler := productionReleaseHandler(api, ProjectScope{OrganizationID: "org", ProjectID: "project"}, token)
+	const suffix = "/worker-apps/app-selected/environments/production/target"
+	for _, tc := range []struct {
+		project, auth string
+		want          int
+	}{
+		{"project", "Bearer regular-user", http.StatusUnauthorized},
+		{"other", "Bearer " + token, http.StatusForbidden},
+		{"project", "Bearer " + token, http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/projects/"+tc.project+suffix, nil)
+		req.Header.Set("Authorization", tc.auth)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Fatalf("expected status %d, got %d", tc.want, res.Code)
+		}
+		if tc.want == http.StatusOK {
+			want := `{"organizationId":"org","projectId":"project","appId":"app-selected","workerPoolAssignmentId":"approved","targetRevision":"` + strings.Repeat("1", 64) + `"}`
+			if strings.TrimSpace(res.Body.String()) != want || res.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("unexpected target response: %s", res.Body)
+			}
+		}
+	}
+	if api.calls != 1 {
+		t.Fatalf("unexpected production target lookups: %d", api.calls)
+	}
+}
+
+func TestProductionTargetRevisionBindsResourcePins(t *testing.T) {
+	target := ProductionTarget{
+		Namespace: "isolated", Domain: "workers.prod.test", AssignmentID: "approved", Profile: "profile",
+		Gateway: platform.GatewayRef{ObjectName: platform.ObjectName{Namespace: "isolated", Name: "private"}, SectionName: "https"},
+		Router:  platform.RouterRef{ObjectName: platform.ObjectName{Namespace: "isolated", Name: "router"}, Port: 443},
+		Pin: platform.ProductionReleasePin{
+			Profile:    platform.ObjectPin{UID: "profile", Generation: 1},
+			WorkerPool: platform.ObjectPin{UID: "pool", Generation: 1}, GatewayUID: "gateway",
+		},
+	}
+	first, err := target.revision()
+	if err != nil || !releaseRevision.MatchString(first) {
+		t.Fatalf("wrong target revision format: %v", err)
+	}
+	second, err := target.revision()
+	if err != nil || second != first {
+		t.Fatal("same target produced a different revision")
+	}
+	for _, change := range []func(*ProductionTarget){
+		func(target *ProductionTarget) { target.Pin.Profile.Generation++ },
+		func(target *ProductionTarget) { target.Pin.WorkerPool.Generation++ },
+		func(target *ProductionTarget) { target.Pin.GatewayUID = "gateway-replaced" },
+		func(target *ProductionTarget) { target.Router.Port = 8443 },
+	} {
+		changed := target
+		change(&changed)
+		if revision, err := changed.revision(); err != nil || revision == first {
+			t.Fatal("changed target retained its previous revision")
+		}
 	}
 }
 
@@ -199,6 +271,15 @@ func TestWorkerAppPostgresProductionRelease(t *testing.T) {
 		VALUES ($1, $2, $3, 'app', 'legacy', $4)`, scope.OrganizationID, scope.ProjectID, app, input.Package); err != nil {
 		t.Fatal(err)
 	}
+	selection, err := s.Target(ctx, app)
+	if err != nil || selection.OrganizationID != scope.OrganizationID || selection.ProjectID != scope.ProjectID ||
+		selection.AppID != app || selection.AssignmentID != target.AssignmentID || !releaseRevision.MatchString(selection.TargetRevision) {
+		t.Fatalf("registered app did not return the approved target: %+v, %v", selection, err)
+	}
+	if _, err := s.Prepare(ctx, app, promotion, input); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("new release admitted without a target revision: %v", err)
+	}
+	input.TargetRevision = selection.TargetRevision
 
 	var results [2]ProductionReleaseStatus
 	var admissionErrors [2]error
@@ -295,6 +376,68 @@ func TestWorkerAppPostgresProductionRelease(t *testing.T) {
 	changedPin, err := s.Get(ctx, app, promotion)
 	if err != nil || changedPin.State != releaseFailed || changedPin.Reason != "production_profile_changed" || changedPin.URL != "" {
 		t.Fatalf("changed pin returned a target: %+v, %v", changedPin, err)
+	}
+
+	// The assignment name survives configuration replacement, but its selected resource pins do not.
+	updatedTarget := target
+	updatedTarget.Pin.Profile.Generation = 2
+	updated, err := NewProductionReleaseService(ctx, db, kube, scope, updatedTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := updated.Target(ctx, app)
+	if err != nil || next.AssignmentID != selection.AssignmentID || next.TargetRevision == selection.TargetRevision {
+		t.Fatalf("reconfigured assignment did not change selection: %+v, %v", next, err)
+	}
+	const nextPromotion = "33333333-3333-4333-8333-333333333333"
+	if _, err := updated.Prepare(ctx, app, nextPromotion, input); !errors.Is(err, ErrDeploymentChanged) {
+		t.Fatalf("new release selected reconfigured resources: %v", err)
+	}
+	retry, err := updated.Prepare(ctx, app, promotion, input)
+	if err != nil || retry.ReleaseID != releaseID || retry.Reason != "production_target_changed" || retry.URL != "" {
+		t.Fatalf("exact retry did not preserve the frozen release: %+v, %v", retry, err)
+	}
+	fresh := input
+	fresh.TargetRevision = next.TargetRevision
+	if _, err := updated.Prepare(ctx, app, promotion, fresh); !errors.Is(err, ErrDeploymentChanged) {
+		t.Fatalf("retry replaced the old approved target: %v", err)
+	}
+	if accepted, err := updated.Prepare(ctx, app, nextPromotion, fresh); err != nil || accepted.State != releasePreparing {
+		t.Fatalf("new approval for replaced target was rejected: %+v, %v", accepted, err)
+	}
+
+	const oldPromotion = "44444444-4444-4444-8444-444444444444"
+	oldInput := input
+	oldInput.TargetRevision = ""
+	oldReleaseID := "wpr-legacy-" + suffix
+	if _, err := db.Exec(ctx, `INSERT INTO worker_app_production_releases
+		(release_id, organization_id, project_id, app_id, promotion_id, snapshot)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		oldReleaseID, scope.OrganizationID, scope.ProjectID, app, oldPromotion,
+		productionSnapshot{Request: oldInput, Target: target}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := updated.Prepare(ctx, app, oldPromotion, oldInput)
+	if err != nil || old.ReleaseID != oldReleaseID {
+		t.Fatalf("exact legacy retry did not preserve the old release: %+v, %v", old, err)
+	}
+	if old, err := updated.Get(ctx, app, oldPromotion); err != nil || old.ReleaseID != oldReleaseID {
+		t.Fatalf("old release became unreadable: %+v, %v", old, err)
+	}
+	if _, err := updated.Prepare(ctx, app, oldPromotion, fresh); !errors.Is(err, ErrDeploymentChanged) {
+		t.Fatalf("retry acquired a target revision for the old release: %v", err)
+	}
+
+	unregistered := "app-" + strings.Repeat("b", 36)
+	if _, err := updated.Target(ctx, unregistered); !errors.Is(err, ErrDeploymentNotFound) {
+		t.Fatalf("unregistered app retrieved a target: %v", err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE worker_apps SET deletion_request = 'retiring'
+		WHERE organization_id = $1 AND project_id = $2 AND app_id = $3`, scope.OrganizationID, scope.ProjectID, app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updated.Target(ctx, app); !errors.Is(err, ErrDeletionPending) {
+		t.Fatalf("app being retired retrieved a target: %v", err)
 	}
 }
 

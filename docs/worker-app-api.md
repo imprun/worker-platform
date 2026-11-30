@@ -119,10 +119,17 @@ Platform API가 승인한 고정 패키지를 준비하는 서비스용 경로�
 별도 HTTPS 리스너에서만 이 경로를 사용할 수 있다. 토큰은 승인 입력을 전달하는 Platform API 서비스
 전용이며 Job 및 개발 앱 리스너에는 이 경로를 등록하지 않는다.
 
+`GET /projects/{projectId}/worker-apps/{appId}/environments/production/target`은 등록된 앱의
+`organizationId`, `projectId`, `appId`, `workerPoolAssignmentId`, `targetRevision`을 반환한다.
+승인할 때 조회한 할당 ID와 대상 리비전을 함께 고정한다. 대상 리비전은 서버의 운영 대상 설정과
+리소스 고정값을 묶은 64자리 소문자 해시다.
+
 `PUT /projects/{projectId}/worker-apps/{appId}/environments/production/releases/{promotionId}`는 고정
 `buildUuid`, `sourceRevision`(64자리 소문자 해시), `package`의 `repository`와 `digest`, 서버가 승인한
-`workerPoolAssignmentId`를 받는다. `202`는 PostgreSQL 접수 상태다. 같은 승인과 입력으로 다시 호출하면
-같은 릴리스를 돌려주며, 같은 승인에 다른 앱이나 입력이 들어오면 `409`다. 같은 경로의 `GET`에서
+`workerPoolAssignmentId`와 `targetRevision`을 받는다. 새 접수에는 현재 대상 리비전이 필요하다.
+대상 리비전이 바뀌면 `409`로 새 승인을 요구한다. `202`는 PostgreSQL 접수 상태다. 이미 접수된
+승인은 저장된 입력으로 재시도한다. 대상 리비전이 추가되기 전에 접수된 승인도 동일한 기존 입력으로
+재시도할 수 있다. 같은 승인에 다른 앱이나 입력이 들어오면 `409`다. 같은 경로의 `GET`에서
 `preparing`, `ready`, `failed`, `uncertain` 및 사유를 조회한다. 현재 증거가 유효한 `ready` 응답에는
 검증한 `executionRevision`과 내부 `url`이 포함된다.
 

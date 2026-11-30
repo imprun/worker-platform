@@ -7,6 +7,7 @@ import (
 )
 
 type productionReleaseAPI interface {
+	Target(context.Context, string) (ProductionReleaseTarget, error)
 	Prepare(context.Context, string, string, ProductionReleaseRequest) (ProductionReleaseStatus, error)
 	Get(context.Context, string, string) (ProductionReleaseStatus, error)
 }
@@ -18,7 +19,8 @@ func ProductionReleaseHandler(service *ProductionReleaseService, token string) h
 
 func productionReleaseHandler(service productionReleaseAPI, scope ProjectScope, token string) http.Handler {
 	mux := http.NewServeMux()
-	const path = "/projects/{project}/worker-apps/{app}/environments/production/releases/{promotion}"
+	const base = "/projects/{project}/worker-apps/{app}/environments/production"
+	const path = base + "/releases/{promotion}"
 	principal := []byte("Bearer " + token)
 	access := func(r *http.Request, project string, _ bool) (ProjectScope, error) {
 		if len(token) < 32 || len(r.Header.Values("Authorization")) != 1 ||
@@ -30,6 +32,11 @@ func productionReleaseHandler(service productionReleaseAPI, scope ProjectScope, 
 		}
 		return scope, nil
 	}
+	mux.HandleFunc("GET "+base+"/target", scoped(access, false, func(w http.ResponseWriter, r *http.Request, _ ProjectScope) error {
+		target, err := service.Target(r.Context(), r.PathValue("app"))
+		w.Header().Set("Cache-Control", "no-store")
+		return respond(w, http.StatusOK, target, err)
+	}))
 	mux.HandleFunc("PUT "+path, scoped(access, true, func(w http.ResponseWriter, r *http.Request, _ ProjectScope) error {
 		var request ProductionReleaseRequest
 		if err := decodeRequest(w, r, &request); err != nil {
