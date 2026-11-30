@@ -11,6 +11,8 @@ Kubernetes Gateway API로 워커를 호출하고 ATE에서 실행합니다. 공�
 
 Echo는 공통 런타임 위에서 JSON을 처리하는 앱 패키지 예제입니다. ARM64 gVisor 풀에서 런타임을 고정하고 앱 패키지만 업데이트하거나 롤백할 수 있습니다. [Echo 앱 패키지 예제](examples/echo/README.md#공통-런타임으로-echo-패키지-배포)
 
+직접 작성한 앱을 OCI로 빌드하고 개발 워커 앱으로 등록하려면 [Catalog Search 예제](examples/catalog-search/README.md)를 따라갑니다.
+
 | 문서 | 내용 |
 | --- | --- |
 | [아키텍처](docs/architecture.md) | 공통 런타임과 앱 패키지, Gateway 호출, 리비전 배포와 롤백 |
