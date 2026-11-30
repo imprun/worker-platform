@@ -66,7 +66,39 @@ k -n "$ns" rollout status deployment/worker-controller --timeout=90s
 
 컨트롤러는 네임스페이스 하나를 감시한다. 같은 네임스페이스의 Gateway를 읽고 `HTTPRoute`를 게시한다. 다른 네임스페이스의 WorkerPool은 지정한 풀에 대한 `get` 권한으로 확인한다. 프로필과 Gateway 리스너는 운영자가 승인한다. 승인된 리스너에서 각 호스트·경로에 워커 하나를 배정한다. 컨트롤러와 Gateway는 Router에 접속할 때 각각 허가된 mTLS 신원을 제시한다. [컨트롤러 RBAC](../deploy/controller/rbac.yaml) · [개발 풀과 네트워크 접근 권한](../examples/echo/controller-access.yaml)
 
-예제 Deployment는 복제본 하나를 사용한다. CA 또는 Router 클라이언트 인증서를 교체하면 `kubectl -n wp-echo-example rollout restart deployment/worker-controller`로 컨트롤러에 반영한다.
+예제 Deployment는 복제본 하나를 사용한다. CA와 TLS 서버 이름은 컨트롤러 시작 시 읽는다. CA를 바꾸면 승인된 신뢰 설정을 반영한 뒤 컨트롤러를 재시작한다. Router 클라이언트 인증서는 시작 시 검사하고 새 TLS 연결마다 마운트된 파일을 다시 읽는다. 이미 연결된 세션에는 다음 TLS 연결부터 새 인증서가 적용된다.
+
+### Router 클라이언트 인증서 자동 갱신
+
+기본 배포는 `router-client` Secret의 `tls.crt`와 `tls.key`를 읽는다. 같은 Secret을 갱신할 때 인증서와 키를 한 번에 바꾸고, Kubelet이 전체 디렉터리 마운트에 반영할 시간을 준다. 두 파일을 읽는 사이 세대가 바뀌어 짝이 맞지 않으면 그 연결은 실패하고 다음 연결에서 다시 읽는다. 시작 시 파일이 없거나, 새 연결에서 인증서가 만료됐거나 키가 맞지 않으면 오류를 반환한다.
+
+전용 카나리에서 Kubelet이 발급과 회전을 맡게 하려면 Router가 ATE Pod Identity signer의 CA와 해당 네임스페이스·서비스 계정의 SPIFFE 신원을 허용하는지 먼저 확인한다. Router 서버 검증용 `-router-ca` 및 `-router-server-name`과 ATE Control 토큰 설정은 기존 값을 사용한다. Kubernetes 1.36에서는 `PodCertificateRequest` 기능과 `certificates.k8s.io/v1beta1/podcertificaterequests` API가 활성화되어 있어야 한다. [Kubernetes 1.36 projected volume 가이드](https://v1-36.docs.kubernetes.io/docs/concepts/storage/projected-volumes/#podcertificate-projected-volumes)
+
+카나리 매니페스트를 만들 때 `-router-cert`와 `-router-key`를 `-router-client-bundle=/etc/ate/router/identity.pem` 하나로 교체한다. 같은 Pod의 `spec.template.spec`에 아래 설정을 합친다. 기존의 다른 컨테이너 인자, 보안 설정, 볼륨과 `/etc/ate/router` 디렉터리 전체 마운트를 유지한다. 아래 블록은 예제 이미지의 UID `65532`를 사용한다. `subPath`로 파일을 마운트하면 교체된 파일을 받지 못한다.
+
+```yaml
+securityContext:
+  runAsUser: 65532
+volumes:
+  - name: router-client
+    secret: null
+    projected:
+      defaultMode: 0400
+      sources:
+        - podCertificate:
+            signerName: podidentity.podcert.ate.dev/identity
+            keyType: ED25519
+            maxExpirationSeconds: 3600
+            credentialBundlePath: identity.pem
+```
+
+`secret: null`은 기존 볼륨의 Secret 항목을 제거하는 패치 값이다. 최종 매니페스트에는 해당 볼륨의 `projected`만 둔다. Gateway는 별도 소비자이므로 Gateway가 사용하는 Secret은 유지한다.
+
+1. 매니페스트를 서버 dry-run으로 검증하고 전용 카나리에 적용한다. 요청한 1시간은 발급 수명의 상한이다. 첫 `PodCertificateRequest`가 `Issued`인지 확인하고 `status.notAfter`와 `status.beginRefreshAt`을 기록한다.
+2. 앱과 OCI digest를 기록하고 새 TLS 연결에서 Router 준비 요청이 통과하는지 확인한다. 갱신 후 새 발급 요청의 유효 기간을 확인한다. 컨트롤러를 재시작하지 않고 전용 Router에서 새 TLS 연결을 만들고 이전에 실패한 동일 앱·digest의 배포를 재시도한다. 이전 활성 리비전의 응답과 카나리의 새 활성 리비전을 각각 확인한다.
+3. 누락·만료·잘못된 인증서가 새 TLS 연결에서 거부되면 마운트와 발급 상태를 확인한다. 파일이 최신 세대로 바뀐 뒤 같은 요청을 재시도한다. 검증에는 발급 시각과 인증서 일련번호, HTTP 결과, 리비전 식별자를 사용한다.
+
+로컬 회전 회귀 테스트는 `go test ./internal/ateclient -run 'TestRouter'`로 실행한다. 실제 mTLS 서버에 연결해 교체 전후의 인증서 일련번호와 만료·누락·불일치 이후 재시도를 확인한다.
 
 ## 적용·업데이트·롤백
 

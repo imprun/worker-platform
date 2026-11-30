@@ -25,6 +25,7 @@ type Options struct {
 	address, ca, serverName, tokenFile    string
 	routerURL, routerCA, routerServerName string
 	routerCertificate, routerPrivateKey   string
+	routerClientBundle                    string
 }
 
 func (o *Options) Register(flags *flag.FlagSet) {
@@ -37,6 +38,7 @@ func (o *Options) Register(flags *flag.FlagSet) {
 	flags.StringVar(&o.routerServerName, "router-server-name", "", "ATE Router TLS server name for a tunnel")
 	flags.StringVar(&o.routerCertificate, "router-cert", "", "client certificate for the ATE Router")
 	flags.StringVar(&o.routerPrivateKey, "router-key", "", "client private key for the ATE Router")
+	flags.StringVar(&o.routerClientBundle, "router-client-bundle", "", "single PEM file with the client certificate chain and private key for the ATE Router")
 }
 
 type Client struct {
@@ -148,15 +150,21 @@ func (o Options) newRouterProbe() (routerProbe, error) {
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return routerProbe{}, errors.New("-router-url must be an HTTPS origin")
 	}
-	if o.routerCA == "" || o.routerCertificate == "" || o.routerPrivateKey == "" {
-		return routerProbe{}, errors.New("Router readiness requires -router-ca, -router-cert, and -router-key")
+	if o.routerCA == "" {
+		return routerProbe{}, errors.New("Router readiness requires -router-ca")
+	}
+	if o.routerClientBundle == "" {
+		if o.routerCertificate == "" || o.routerPrivateKey == "" {
+			return routerProbe{}, errors.New("Router readiness requires -router-client-bundle or both -router-cert and -router-key")
+		}
+	} else if o.routerCertificate != "" || o.routerPrivateKey != "" {
+		return routerProbe{}, errors.New("-router-client-bundle cannot be combined with -router-cert or -router-key")
 	}
 	roots, err := loadTrust(o.routerCA)
 	if err != nil {
 		return routerProbe{}, fmt.Errorf("load ATE Router trust: %w", err)
 	}
-	certificate, err := tls.LoadX509KeyPair(o.routerCertificate, o.routerPrivateKey)
-	if err != nil {
+	if _, err := o.loadRouterIdentity(); err != nil {
 		return routerProbe{}, fmt.Errorf("load ATE Router client identity: %w", err)
 	}
 	return routerProbe{
@@ -167,7 +175,9 @@ func (o Options) newRouterProbe() (routerProbe, error) {
 				ForceAttemptHTTP2: true,
 				TLSClientConfig: &tls.Config{
 					MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: o.routerServerName,
-					Certificates: []tls.Certificate{certificate},
+					GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						return o.loadRouterIdentity()
+					},
 				},
 			},
 		},
