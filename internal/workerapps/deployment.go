@@ -1,6 +1,7 @@
 package workerapps
 
 import (
+	"context"
 	"errors"
 	"slices"
 
@@ -20,6 +21,8 @@ type DevelopmentTarget struct {
 	ApprovedProfiles []string
 	EchoPackage      string
 	Trigger          platform.HTTPTrigger
+	RetirementSpace  string
+	RetireActor      func(context.Context, platform.OwnedActiveActor) (bool, error)
 	profilePin       string
 }
 

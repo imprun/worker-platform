@@ -50,6 +50,8 @@
        ON worker_pool_assignments TO worker_apps_runtime;
    ~~~
 
+   삭제 흐름은 `worker_apps.retirement_actor`를 읽는다. 개발 Actor 회수를 구성한 경우에만 `GRANT UPDATE (retirement_actor) ON worker_apps TO worker_apps_runtime`를 추가한다. 기존 앱·릴리스가 들어 있는 데이터베이스에서는 소유자 프로비저닝을 다시 실행해 nullable `jsonb` 열과 해당 버전의 보호 트리거를 설치한다. [개발 Actor 회수 설정](ate-controller.md)
+
    운영 릴리스 테이블에는 권한을 부여하지 않는다. 테이블 전체 `INSERT`나 `UPDATE`, 허용 목록 밖의 열 쓰기는 시작 시 거부된다. 검사 범위에는 직접 권한, `PUBLIC`, 상속과 `SET ROLE`로 실제 행사할 수 있는 권한이 포함된다. 기존 공유 스키마에 `PUBLIC`의 CREATE가 부여된 환경에서는 관리자가 영향 범위를 먼저 확인한다.
 
 4. 런타임은 제한 역할의 DSN과 기존 Worker Apps 설정을 사용한다.

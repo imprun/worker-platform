@@ -70,18 +70,28 @@ func TestRestrictedAppGuardIntegrityPostgres(t *testing.T) {
 				" REFERENCES worker_apps (organization_id, project_id, app_id)",
 			dropFK + addFK + reference + "(organization_id, project_id, app_id)",
 		},
+		{
+			"Actor evidence has the wrong data type",
+			"ALTER TABLE worker_apps ALTER COLUMN retirement_actor TYPE text USING retirement_actor::text",
+			"ALTER TABLE worker_apps ALTER COLUMN retirement_actor TYPE jsonb USING retirement_actor::jsonb",
+		},
+		{
+			"Actor evidence is no longer nullable",
+			"ALTER TABLE worker_apps ALTER COLUMN retirement_actor SET NOT NULL",
+			"ALTER TABLE worker_apps ALTER COLUMN retirement_actor DROP NOT NULL",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if err := checkRestrictedAppSchema(t.Context(), dev); err != nil {
+			if err := checkRestrictedAppSchema(t.Context(), dev, false); err != nil {
 				t.Fatalf("prepared schema did not start: %v", err)
 			}
 			execGuardFixture(t, owner, test.change)
-			if err := checkRestrictedAppSchema(t.Context(), dev); err == nil {
-				t.Error("restricted startup accepted the invalid retirement guard or foreign key")
+			if err := checkRestrictedAppSchema(t.Context(), dev, false); err == nil {
+				t.Error("restricted startup accepted the invalid retirement schema")
 			}
 			execGuardFixture(t, owner, test.restore)
-			if err := checkRestrictedAppSchema(t.Context(), dev); err != nil {
+			if err := checkRestrictedAppSchema(t.Context(), dev, false); err != nil {
 				t.Fatalf("restored schema did not start: %v", err)
 			}
 		})
@@ -105,7 +115,7 @@ func testRestrictedAppRetirementOrdering(t *testing.T, reserveFirst bool) {
 	kube := fake.NewSimpleDynamicClient(runtime.NewScheme())
 	service, err := NewRestrictedService(ctx, dev, kube, func(context.Context, ProjectScope, string) (DevelopmentTarget, error) {
 		return DevelopmentTarget{Namespace: "development"}, nil
-	})
+	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,12 +26,13 @@ var schemaSQL string
 type TargetResolver func(context.Context, ProjectScope, string) (DevelopmentTarget, error)
 
 type Service struct {
-	db            *pgxpool.Pool
-	kube          dynamic.Interface
-	target        TargetResolver
-	restricted    bool
-	poolNamespace string
-	poolCatalog   map[string][]DevelopmentPool
+	db              *pgxpool.Pool
+	kube            dynamic.Interface
+	target          TargetResolver
+	restricted      bool
+	actorRetirement bool
+	poolNamespace   string
+	poolCatalog     map[string][]DevelopmentPool
 }
 
 func NewService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver) (*Service, error) {

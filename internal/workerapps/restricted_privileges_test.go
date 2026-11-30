@@ -61,7 +61,7 @@ func TestRestrictedAppEffectivePrivilegesPostgres(t *testing.T) {
 	}
 	start := func(t *testing.T, want string) *Service {
 		t.Helper()
-		service, err := NewRestrictedService(ctx, dev, kube, target)
+		service, err := NewRestrictedService(ctx, dev, kube, target, false)
 		switch {
 		case want == "" && err != nil:
 			t.Fatalf("exact PostgreSQL privileges refused: %v", err)

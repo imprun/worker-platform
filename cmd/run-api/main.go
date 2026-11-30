@@ -119,22 +119,22 @@ func runWithArgs(ctx context.Context, args []string, kubeClient func() (dynamic.
 			appDSNFile = *dsnFile
 		}
 		init, cancel := context.WithTimeout(ctx, 15*time.Second)
-		handler, appsPool, err := openWorkerApps(init, *appsFile, appDSNFile, *namespace, restricted, kubeClient)
+		apps, err := openWorkerApps(init, *appsFile, appDSNFile, *namespace, restricted, kubeClient)
 		if err == nil && restricted {
-			err = checkRuntimeLogins(init, store, appsPool)
+			err = checkRuntimeLogins(init, store, apps.pool)
 		}
 		cancel()
 		if err != nil {
-			if appsPool != nil {
-				appsPool.Close()
+			if apps != nil {
+				apps.close()
 			}
 			return err
 		}
-		defer appsPool.Close()
+		defer apps.close()
 		if restricted {
-			checkApps = appsPool.Ping
+			checkApps = apps.pool.Ping
 		}
-		mux.Handle("/projects/", handler)
+		mux.Handle("/projects/", apps.handler)
 	}
 
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {

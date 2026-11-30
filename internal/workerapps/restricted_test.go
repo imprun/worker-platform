@@ -57,7 +57,7 @@ func TestRestrictedAppRetirementPostgres(t *testing.T) {
 		t.Error("retained app should be refused before selecting a Kubernetes target")
 		return DevelopmentTarget{}, nil
 	}
-	if _, err := NewRestrictedService(ctx, runtimePool, kube, target); err == nil {
+	if _, err := NewRestrictedService(ctx, runtimePool, kube, target, false); err == nil {
 		t.Fatal("runtime started before owner installed the retirement guard")
 	}
 	for range 2 {
@@ -69,11 +69,11 @@ func TestRestrictedAppRetirementPostgres(t *testing.T) {
 	if err := initializeAppSchema(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewRestrictedService(ctx, runtimePool, kube, target)
+	service, err := NewRestrictedService(ctx, runtimePool, kube, target, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewRestrictedService(ctx, owner, kube, target); err == nil {
+	if _, err := NewRestrictedService(ctx, owner, kube, target, false); err == nil {
 		t.Fatal("restricted runtime accepted an owner DSN")
 	}
 
@@ -139,7 +139,7 @@ func TestRestrictedAppRetirementPostgres(t *testing.T) {
 	}
 
 	exec(owner, "GRANT SELECT (app_id) ON worker_app_production_releases TO "+role)
-	if _, err := NewRestrictedService(ctx, runtimePool, kube, target); err == nil {
+	if _, err := NewRestrictedService(ctx, runtimePool, kube, target, false); err == nil {
 		t.Fatal("restricted runtime accepted direct column access to production releases")
 	}
 }

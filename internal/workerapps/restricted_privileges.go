@@ -14,10 +14,10 @@ func (s *Service) RequirePoolAssignmentWrites(ctx context.Context) error {
 	if !s.restricted {
 		return nil
 	}
-	return checkRestrictedAppPrivileges(ctx, s.db, true)
+	return checkRestrictedAppPrivileges(ctx, s.db, true, s.actorRetirement)
 }
 
-func checkRestrictedAppPrivileges(ctx context.Context, db *pgxpool.Pool, requirePoolWrites bool) error {
+func checkRestrictedAppPrivileges(ctx context.Context, db *pgxpool.Pool, requirePoolWrites, actorRetirement bool) error {
 	var bounded, sufficient bool
 	// PostgreSQL resolves PUBLIC and inherited grants for each principal. Check
 	// the login role too so a startup role setting cannot hide broader rights.
@@ -42,7 +42,8 @@ func checkRestrictedAppPrivileges(ctx context.Context, db *pgxpool.Pool, require
 		), allowed_writes(relation, operation, columns, required) AS (
 			VALUES
 				('worker_apps', 'INSERT', ARRAY['organization_id', 'project_id', 'app_id', 'name', 'profile', 'package'], true),
-				('worker_apps', 'UPDATE', ARRAY['deletion_request', 'deleted_at'], true),
+				('worker_apps', 'UPDATE', CASE WHEN $2::boolean THEN ARRAY['deletion_request', 'deleted_at', 'retirement_actor']
+					ELSE ARRAY['deletion_request', 'deleted_at'] END, true),
 				('worker_pool_assignments', 'INSERT', ARRAY['organization_id', 'project_id', 'worker_pool_id', 'assignment_id',
 					'profile', 'profile_uid', 'profile_generation'], $1::boolean),
 				('worker_pool_assignments', 'UPDATE', ARRAY[]::text[], false)
@@ -87,7 +88,7 @@ func checkRestrictedAppPrivileges(ctx context.Context, db *pgxpool.Pool, require
 				CROSS JOIN LATERAL pg_catalog.unnest(w.columns) AS allowed(column_name)
 				WHERE w.required
 					AND NOT pg_catalog.has_column_privilege(current_user, r.oid, allowed.column_name, w.operation)
-			)`, requirePoolWrites).Scan(&bounded, &sufficient)
+			)`, requirePoolWrites, actorRetirement).Scan(&bounded, &sufficient)
 	if err != nil {
 		return fmt.Errorf("verify Worker Apps PostgreSQL privileges: %w", err)
 	}

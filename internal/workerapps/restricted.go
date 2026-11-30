@@ -20,20 +20,21 @@ func ProvisionRestricted(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 // NewRestrictedService opens the prepared schema without performing migrations.
-func NewRestrictedService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver) (*Service, error) {
+func NewRestrictedService(ctx context.Context, db *pgxpool.Pool, kube dynamic.Interface, target TargetResolver, actorRetirement bool) (*Service, error) {
 	service, err := newService(db, kube, target)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkRestrictedAppSchema(ctx, db); err != nil {
+	if err := checkRestrictedAppSchema(ctx, db, actorRetirement); err != nil {
 		return nil, err
 	}
 	service.restricted = true
+	service.actorRetirement = actorRetirement
 	return service, nil
 }
 
-func checkRestrictedAppSchema(ctx context.Context, db *pgxpool.Pool) error {
-	if _, err := db.Exec(ctx, "SELECT "+appColumns+", organization_id, deleted_at FROM worker_apps WHERE FALSE"); err != nil {
+func checkRestrictedAppSchema(ctx context.Context, db *pgxpool.Pool, actorRetirement bool) error {
+	if _, err := db.Exec(ctx, "SELECT "+appColumns+", organization_id, deleted_at, retirement_actor FROM worker_apps WHERE FALSE"); err != nil {
 		return fmt.Errorf("verify prepared Worker Apps table: %w", err)
 	}
 	if _, err := db.Exec(ctx, `SELECT organization_id, project_id, worker_pool_id, assignment_id, profile, profile_uid, profile_generation
@@ -51,6 +52,9 @@ func checkRestrictedAppSchema(ctx context.Context, db *pgxpool.Pool) error {
 	err := db.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_trigger guard
 		JOIN pg_catalog.pg_class apps ON apps.oid = guard.tgrelid
+		JOIN pg_catalog.pg_attribute actor ON actor.attrelid = apps.oid AND actor.attname = 'retirement_actor'
+			AND actor.atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype AND NOT actor.attnotnull
+			AND NOT actor.attisdropped AND actor.attgenerated = ''
 		JOIN pg_catalog.pg_class releases ON releases.relnamespace = apps.relnamespace
 			AND releases.relname = 'worker_app_production_releases'
 		JOIN pg_catalog.pg_proc body ON body.oid = guard.tgfoid
@@ -84,7 +88,7 @@ func checkRestrictedAppSchema(ctx context.Context, db *pgxpool.Pool) error {
 		return fmt.Errorf("verify prepared Worker Apps retirement guard: %w", err)
 	}
 	if !protected {
-		return errors.New("Worker Apps retirement guard or production release foreign key does not match the prepared schema")
+		return errors.New("Worker Apps retirement column, guard, or production release foreign key does not match the prepared schema")
 	}
-	return checkRestrictedAppPrivileges(ctx, db, false)
+	return checkRestrictedAppPrivileges(ctx, db, false, actorRetirement)
 }

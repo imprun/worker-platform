@@ -175,3 +175,12 @@ Kubernetes v1.36.6, Gateway API v1.6.1, agentgateway v1.7.0, ATE v1.0.0의 별�
 새 리비전의 게시 또는 Gateway 확인이 실패하면 이전 활성 라우트를 복구한다. 동일한 UID와 소유자를 갖고 실패한 시도가 기록한 세대와 명세가 그대로일 때만 되돌린다. 더 새 라우트가 반영되었으면 해당 변경을 보존한다. 복구는 이전 Gateway 리스너가 복구된 세대의 `Accepted`와 `ResolvedRefs`를 보고하고 Gateway의 `Programmed`를 확인한 뒤 완료된다.
 
 복구를 확인할 수 없으면 `RouteRecoveryUnconfirmed`를 표시한다. 첫 게시가 실패하고 라우트가 남았다면 생성 시도의 UID를 확인할 수 없으므로 삭제하지 않고 같은 상태를 표시한다. 이때 활성 리비전은 마지막 게시 확인값이다. Run API는 이후 게시가 확인될 때까지 앱 테스트와 연결 대상 제공을 보류한다.
+## 개발 앱 삭제 시 활성 Actor 정리
+
+격리된 개발 Atespace에서 등록 앱 삭제와 함께 마지막으로 게시된 동기 Actor를 정리하려면 Run API의 워커 앱 설정에 `actorRetirement`를 추가한다. `atespace`는 전용 개발 공간이다. `control`에는 `address`, `caFile`, `tokenFile`을 지정한다. TLS 호스트 이름 재정의가 필요한 환경은 `serverName`을 함께 지정한다. 서비스 계정에는 해당 Atespace의 Actor 조회와 삭제만 허용한다. 설정을 생략한 배포는 기존 삭제 흐름을 사용한다.
+
+Platform API의 삭제 예약 확인 후 Run API가 HTTPWorker와 Actor의 UID를 PostgreSQL에 기록한다. HTTPWorker와 HTTPRoute가 모두 사라지면 ATE에 같은 UID와 버전으로 삭제를 요청한다. ATE에서 Actor가 사라질 때까지 `202 Accepted`로 삭제 대기를 유지한다. 이 기록이 남은 상태에서 연동 설정을 제거하면 `503 Service Unavailable`로 재시도할 수 있다. 인스턴스 교체 전에도 같은 개발 네임스페이스와 Atespace를 사용한다.
+
+제한 모드에서는 `worker_apps.retirement_actor`를 읽을 수 있어야 한다. 위 연동을 활성화한 경우에만 해당 열의 `UPDATE`를 허용한다. 릴리스가 보존된 앱의 Actor 기록 변경은 삭제 예약과 같은 PostgreSQL 트리거에서 거부된다.
+
+이 경로는 등록된 동기 개발 앱의 마지막 게시 Actor를 정리한다. Job 실행, 보존 중인 Production 릴리스, 수동 관리 HTTPWorker, 이전 리비전과 준비 중 실패한 Actor는 각 수명주기에 따라 관리한다. 이미 삭제된 앱에서 누락된 Actor 소유권은 별도로 확인한다.
