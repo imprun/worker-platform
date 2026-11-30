@@ -12,11 +12,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
 	"github.com/imprun/worker-platform/internal/apppackage"
 )
+
+var executionRevisionPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 func main() {
 	address := flag.String("listen", ":80", "HTTP listen address")
@@ -29,17 +32,25 @@ func main() {
 	}
 }
 
-// 호출 증거에는 런타임이 검증한 OCI digest를 기록한다. 앱의 JSON 응답은 그대로 둔다.
-func withPackageDigest(handler http.Handler, digest string) http.Handler {
+// The runtime owns these headers independently of the app's JSON response.
+func withExecutionEvidence(handler http.Handler, digest, revision string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/invoke" {
+		invoke := r.Method == http.MethodPost && r.URL.Path == "/invoke"
+		if invoke {
 			w.Header().Set("X-Imprun-Worker-Package-Digest", digest)
+		}
+		if revision != "" && (invoke || (r.Method == http.MethodGet && r.URL.Path == "/readyz")) {
+			w.Header().Set(apppackage.ExecutionRevisionHeader, revision)
 		}
 		handler.ServeHTTP(w, r)
 	})
 }
 
 func run(ctx context.Context, address string) error {
+	revision := os.Getenv(apppackage.ExecutionRevisionEnv)
+	if revision != "" && !executionRevisionPattern.MatchString(revision) {
+		return fmt.Errorf("%s must be a lowercase SHA-256 revision", apppackage.ExecutionRevisionEnv)
+	}
 	ref, err := apppackage.ParseReference(os.Getenv(apppackage.ReferenceEnv))
 	if err != nil {
 		return err
@@ -80,7 +91,7 @@ func run(ctx context.Context, address string) error {
 
 	server := &http.Server{
 		Addr:              address,
-		Handler:           withPackageDigest(runner.routes(), ref.Digest),
+		Handler:           withExecutionEvidence(runner.routes(), ref.Digest, revision),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      100 * time.Second,

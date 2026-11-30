@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imprun/worker-platform/internal/apppackage"
 	ate "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -65,6 +66,46 @@ func TestATERevisionUsesEffectiveExecutionSettings(t *testing.T) {
 	}
 }
 
+func TestATEExecutionRevisionProofUsesVersionedTemplate(t *testing.T) {
+	w, p := ateExample(t)
+	legacyImage, err := BuildATEPlan(w, p)
+	if err != nil || legacyImage.Template.GetMetadata().GetName() != "wp-echo-f73ef46dc9081ffc1f" {
+		t.Fatalf("legacy template identity changed: %v, %v", legacyImage.Template.GetMetadata(), err)
+	}
+	p.Spec.RuntimeImage = w.Spec.Image
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	if _, err := BuildATEPlan(w, p); err == nil {
+		t.Fatal("accepted execution proof from a standalone image")
+	}
+	w.Spec.Image = ""
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	proven, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(proven.Template.GetContainers()[0].GetEnv(), func(env *ate.EnvVar) bool {
+		return env.GetName() == apppackage.ExecutionRevisionEnv && env.GetValue() == proven.Revision
+	}) || !strings.Contains(string(proven.Route.Spec), proven.Actor.GetMetadata().GetName()) {
+		t.Fatal("execution revision was not bound to the routed template")
+	}
+	p.Spec.ExecutionRevisionProof = ""
+	legacy, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Template.GetMetadata().GetName() == proven.Template.GetMetadata().GetName() ||
+		len(legacy.Template.GetContainers()[0].GetEnv()) != 1 {
+		t.Fatal("proof reused or mutated the legacy packaged template")
+	}
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	p.Spec.PoolID = "different-approved-pool"
+	another, err := BuildATEPlan(w, p)
+	if err != nil || another.Revision == proven.Revision {
+		t.Fatalf("same package on a different pool shared an execution revision: %q, %v", another.Revision, err)
+	}
+}
+
 func TestATEDirectDeploymentGatesRouteAndReusesRevisions(t *testing.T) {
 	w, p := ateExample(t)
 	control := &ateFixture{
@@ -77,7 +118,10 @@ func TestATEDirectDeploymentGatesRouteAndReusesRevisions(t *testing.T) {
 	failProbe := false
 	d := ATEDeployment{
 		Control: control, Cluster: cluster, PollInterval: time.Millisecond,
-		Ready: func(context.Context, *ate.ObjectRef) (bool, error) {
+		Ready: func(_ context.Context, _ *ate.ObjectRef, revision string) (bool, error) {
+			if revision != "" {
+				t.Fatalf("legacy deployments must not require runtime proof: %s", revision)
+			}
 			if failProbe {
 				return false, probeError
 			}
@@ -139,7 +183,7 @@ func TestATEFailedGatewayConfirmationRestoresActiveRoute(t *testing.T) {
 	cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway}
 	deployment := ATEDeployment{
 		Control: control, Cluster: cluster, PollInterval: time.Millisecond,
-		Ready: func(context.Context, *ate.ObjectRef) (bool, error) { return true, nil },
+		Ready: func(context.Context, *ate.ObjectRef, string) (bool, error) { return true, nil },
 	}
 	if _, err := deployment.Deploy(t.Context(), w, p); err != nil {
 		t.Fatal(err)
@@ -153,6 +197,57 @@ func TestATEFailedGatewayConfirmationRestoresActiveRoute(t *testing.T) {
 	}
 	if string(cluster.route.Spec) != previous || cluster.publications != 3 {
 		t.Fatalf("이전 배포 복구가 수행되지 않았습니다: %d", cluster.publications)
+	}
+}
+
+func TestATEExecutionProofGatesRoutePublication(t *testing.T) {
+	w, p := ateExample(t)
+	p.Spec.RuntimeImage = w.Spec.Image
+	p.Spec.ExecutionRevisionProof = executionRevisionProofV1
+	w.Spec.Image = ""
+	w.Spec.AppPackage = "packages.example.test/workers/echo@sha256:" + strings.Repeat("2", 64)
+	p.Spec.Egress = []EgressRule{{Protocol: "tlsPassthrough", Hostname: "packages.example.test", Port: 443}}
+	plan, err := BuildATEPlan(w, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := &ateClusterFixture{gateway: w.Spec.Trigger.Gateway}
+	probeErr := errors.New("unexpected execution revision")
+	reported := ""
+	changeActor := false
+	control := &ateFixture{
+		templates: map[string]*ate.ActorTemplate{},
+		actors:    map[string]*ate.Actor{},
+		policies:  map[string]*ate.EgressPolicy{},
+	}
+	deployment := ATEDeployment{
+		Control: control,
+		Cluster: cluster, PollInterval: time.Millisecond,
+		Ready: func(_ context.Context, ref *ate.ObjectRef, revision string) (bool, error) {
+			if !proto.Equal(ref, objectRef(plan.Actor.GetMetadata())) || revision != plan.Revision {
+				t.Fatalf("probe targeted the wrong Actor or execution revision: %v %s", ref, revision)
+			}
+			if revision != reported {
+				return false, probeErr
+			}
+			if changeActor {
+				control.actors[ref.GetName()].Metadata.Uid = "replacement-actor"
+			}
+			return true, nil
+		},
+	}
+	if _, err := deployment.Deploy(t.Context(), w, p); !errors.Is(err, probeErr) || cluster.publications != 0 {
+		t.Fatalf("unverified execution published a route: %d, %v", cluster.publications, err)
+	}
+	reported = plan.Revision
+	changeActor = true
+	if _, err := deployment.Deploy(t.Context(), w, p); err == nil || cluster.publications != 0 {
+		t.Fatalf("an Actor replaced during the proof probe published a route: %d, %v", cluster.publications, err)
+	}
+	changeActor = false
+	result, err := deployment.Deploy(t.Context(), w, p)
+	if err != nil || result.Revision != reported || result.ActorUID == "" || cluster.publications != 1 {
+		t.Fatalf("proof did not publish the selected revision: %+v, %v", result, err)
 	}
 }
 
