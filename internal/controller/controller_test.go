@@ -120,7 +120,7 @@ func TestPackageRolloutStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(reason, observed, active string, result *platform.ATEDeploymentResult) {
+	check := func(reason, wantReason, observed, active string, result *platform.ATEDeploymentResult) {
 		t.Helper()
 		if err := c.record(ctx, worker, profile, reason, reason, result); err != nil {
 			t.Fatal(err)
@@ -142,19 +142,21 @@ func TestPackageRolloutStatus(t *testing.T) {
 			activePackage = got.Active.AppPackage
 		}
 		if got.ObservedAppPackage != observed || activePackage != active ||
-			got.ObservedGeneration != worker.GetGeneration() || len(got.Conditions) != 1 || got.Conditions[0].Reason != reason {
+			got.ObservedGeneration != worker.GetGeneration() || len(got.Conditions) != 1 || got.Conditions[0].Reason != wantReason {
 			t.Fatalf("배포 상태가 예상과 다릅니다: %+v", got)
 		}
 	}
 
 	update(1, v1)
-	check("Preparing", v1, "", nil)
-	check("Published", v1, v1, &platform.ATEDeploymentResult{Revision: "v1"})
+	check("Preparing", "Preparing", v1, "", nil)
+	check("Published", "Published", v1, v1, &platform.ATEDeploymentResult{Revision: "v1"})
 	update(2, v2)
-	check("Preparing", v2, v1, nil)
-	check("DeploymentPending", v2, v1, nil)
-	check("Preparing", v2, v1, nil)
-	check("Published", v2, v2, &platform.ATEDeploymentResult{Revision: "v2"})
+	check("Preparing", "Preparing", v2, v1, nil)
+	check("DeploymentPending", "DeploymentPending", v2, v1, nil)
+	check("RouteRecoveryUnconfirmed", "RouteRecoveryUnconfirmed", v2, v1, nil)
+	check("Preparing", "RouteRecoveryUnconfirmed", v2, v1, nil)
+	check("DeploymentPending", "RouteRecoveryUnconfirmed", v2, v1, nil)
+	check("Published", "Published", v2, v2, &platform.ATEDeploymentResult{Revision: "v2"})
 }
 
 func TestWorkerAppSubmissionAwaitsConfirmation(t *testing.T) {

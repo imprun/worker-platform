@@ -107,6 +107,12 @@ func (c Controller) record(ctx context.Context, used, profile *unstructured.Unst
 	condition := metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: status.ObservedGeneration, Reason: reason, Message: message,
 	}
+	previous := meta.FindStatusCondition(status.Conditions, "Ready")
+	if result == nil && reason != "RouteRecoveryUnconfirmed" && previous != nil && previous.Reason == "RouteRecoveryUnconfirmed" {
+		// 재시도가 준비 중에 실패해도 확인되지 않은 이전 경로를 다시 사용하지 않는다.
+		condition.Reason = previous.Reason
+		condition.Message = previous.Message
+	}
 	if result != nil {
 		condition.Status = metav1.ConditionTrue
 		status.Active = &publishedRevision{
