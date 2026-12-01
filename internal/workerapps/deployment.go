@@ -1,6 +1,7 @@
 package workerapps
 
 import (
+	"context"
 	"errors"
 	"slices"
 
@@ -20,6 +21,8 @@ type DevelopmentTarget struct {
 	ApprovedProfiles []string
 	EchoPackage      string
 	Trigger          platform.HTTPTrigger
+	RetirementSpace  string
+	RetireActor      func(context.Context, platform.OwnedActiveActor) (bool, error)
 }
 
 // Deployment는 등록된 앱의 리소스 이름을 유지하면서 개발 배포 명세를 만든다.

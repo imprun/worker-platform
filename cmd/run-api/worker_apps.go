@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/imprun/worker-platform/internal/ateclient"
 	"github.com/imprun/worker-platform/internal/platform"
 	"github.com/imprun/worker-platform/internal/workerapps"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,12 +18,18 @@ import (
 )
 
 type workerAppConfig struct {
-	PlatformURL string              `json:"platformURL"`
-	Domain      string              `json:"developmentDomain"`
-	EchoPackage string              `json:"echoPackage"`
-	Gateway     platform.GatewayRef `json:"gateway"`
-	Router      platform.RouterRef  `json:"router"`
-	Projects    []workerAppProject  `json:"projects"`
+	PlatformURL     string                        `json:"platformURL"`
+	Domain          string                        `json:"developmentDomain"`
+	EchoPackage     string                        `json:"echoPackage"`
+	Gateway         platform.GatewayRef           `json:"gateway"`
+	Router          platform.RouterRef            `json:"router"`
+	Projects        []workerAppProject            `json:"projects"`
+	ActorRetirement *workerActiveRetirementConfig `json:"actorRetirement,omitempty"`
+}
+
+type workerActiveRetirementConfig struct {
+	Atespace string                  `json:"atespace"`
+	Control  ateclient.ControlConfig `json:"control"`
 }
 
 type workerAppProject struct {
@@ -33,6 +40,7 @@ type workerAppProject struct {
 
 // 앱 ID를 개발 호스트의 한 DNS 레이블로 사용한다.
 var appHostnameLabel = regexp.MustCompile(`^app-[a-f0-9]{36}$`)
+var atespaceLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) (http.Handler, func(), error) {
 	data, err := os.ReadFile(configFile)
@@ -71,6 +79,31 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 	if err != nil {
 		return nil, nil, errors.New("워커 앱 PostgreSQL 연결을 구성할 수 없습니다")
 	}
+	var retireActor func(context.Context, platform.OwnedActiveActor) (bool, error)
+	var retirementSpace string
+	closeService := pool.Close
+	if config.ActorRetirement != nil {
+		retirementSpace = config.ActorRetirement.Atespace
+		if !atespaceLabel.MatchString(retirementSpace) {
+			pool.Close()
+			return nil, nil, errors.New("configure one dedicated ATE space for Developer Worker retirement")
+		}
+		control, err := ateclient.OpenControl(config.ActorRetirement.Control)
+		if err != nil {
+			pool.Close()
+			return nil, nil, errors.New("configure the scoped ATE Control identity for Developer Worker retirement")
+		}
+		retireActor = func(ctx context.Context, actor platform.OwnedActiveActor) (bool, error) {
+			if actor.Atespace != retirementSpace {
+				return false, errors.New("Actor is outside the configured retirement space")
+			}
+			return platform.RetireActiveActor(ctx, control.Control, actor)
+		}
+		closeService = func() {
+			control.Close()
+			pool.Close()
+		}
+	}
 	service, err := workerapps.NewService(ctx, pool, kube, func(_ context.Context, scope workerapps.ProjectScope, id string) (workerapps.DevelopmentTarget, error) {
 		profiles, ok := projects[scope]
 		if !ok {
@@ -81,6 +114,7 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 		}
 		return workerapps.DevelopmentTarget{
 			Namespace: namespace, ApprovedProfiles: profiles, EchoPackage: config.EchoPackage,
+			RetirementSpace: retirementSpace, RetireActor: retireActor,
 			Trigger: platform.HTTPTrigger{
 				Hostname: id + "." + config.Domain,
 				Gateway:  config.Gateway, Router: config.Router,
@@ -88,7 +122,7 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 		}, nil
 	})
 	if err != nil {
-		pool.Close()
+		closeService()
 		return nil, nil, errors.New("워커 앱 PostgreSQL 스키마를 준비할 수 없습니다")
 	}
 	return workerapps.Handler(func(r *http.Request, project string, write bool) (workerapps.ProjectScope, error) {
@@ -97,5 +131,5 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 			return workerapps.ProjectScope{}, workerapps.ErrForbidden
 		}
 		return scope, err
-	}, service, retire), pool.Close, nil
+	}, service, retire), closeService, nil
 }
