@@ -47,6 +47,7 @@ type DeployRequest struct {
 	Retry           bool           `json:"retry,omitempty"`
 	ResourceVersion string         `json:"resourceVersion,omitempty"`
 	Package         *PackageChoice `json:"package,omitempty"`
+	PoolAssignment  string         `json:"workerPoolAssignmentId,omitempty"`
 }
 
 type AppService interface {
@@ -59,7 +60,7 @@ type AppService interface {
 	Delete(context.Context, ProjectScope, string, func(string) error) (bool, error)
 }
 
-func Handler(access ProjectAccess, service AppService, retire RetirementAccess) http.Handler {
+func Handler(access ProjectAccess, service AppService, retire RetirementAccess) *http.ServeMux {
 	mux := http.NewServeMux()
 	const collection = "/projects/{project}/worker-apps"
 	const development = collection + "/{app}/environments/development"

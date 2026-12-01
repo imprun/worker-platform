@@ -17,12 +17,13 @@ import (
 )
 
 type workerAppConfig struct {
-	PlatformURL string              `json:"platformURL"`
-	Domain      string              `json:"developmentDomain"`
-	EchoPackage string              `json:"echoPackage"`
-	Gateway     platform.GatewayRef `json:"gateway"`
-	Router      platform.RouterRef  `json:"router"`
-	Projects    []workerAppProject  `json:"projects"`
+	PlatformURL string                       `json:"platformURL"`
+	Domain      string                       `json:"developmentDomain"`
+	EchoPackage string                       `json:"echoPackage"`
+	Gateway     platform.GatewayRef          `json:"gateway"`
+	Router      platform.RouterRef           `json:"router"`
+	Projects    []workerAppProject           `json:"projects"`
+	WorkerPools []workerapps.DevelopmentPool `json:"workerPools,omitempty"`
 }
 
 type workerAppProject struct {
@@ -47,10 +48,16 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 	if err != nil {
 		return nil, nil, err
 	}
+	catalogOrgs := make(map[string]bool)
+	for _, entry := range config.WorkerPools {
+		catalogOrgs[entry.OrganizationID] = true
+	}
 	projects := make(map[workerapps.ProjectScope][]string, len(config.Projects))
 	for _, project := range config.Projects {
 		key := workerapps.ProjectScope{OrganizationID: project.OrganizationID, ProjectID: project.ProjectID}
-		if project.OrganizationID == "" || project.ProjectID == "" || len(project.ApprovedProfiles) == 0 || projects[key] != nil {
+		_, duplicate := projects[key]
+		if project.OrganizationID == "" || project.ProjectID == "" || duplicate ||
+			len(project.ApprovedProfiles) == 0 && !catalogOrgs[project.OrganizationID] {
 			return nil, nil, errors.New("워커 앱 프로젝트 설정이 누락되었거나 중복되었습니다")
 		}
 		projects[key] = project.ApprovedProfiles
@@ -91,11 +98,27 @@ func openWorkerApps(ctx context.Context, configFile, dsnFile, namespace string) 
 		pool.Close()
 		return nil, nil, errors.New("워커 앱 PostgreSQL 스키마를 준비할 수 없습니다")
 	}
-	return workerapps.Handler(func(r *http.Request, project string, write bool) (workerapps.ProjectScope, error) {
-		scope, err := access(r, project, write)
-		if err == nil && projects[scope] == nil {
-			return workerapps.ProjectScope{}, workerapps.ErrForbidden
+	restrictProjects := func(resolve workerapps.ProjectAccess) workerapps.ProjectAccess {
+		return func(r *http.Request, project string, write bool) (workerapps.ProjectScope, error) {
+			scope, err := resolve(r, project, write)
+			if _, configured := projects[scope]; err == nil && !configured {
+				return workerapps.ProjectScope{}, workerapps.ErrForbidden
+			}
+			return scope, err
 		}
-		return scope, err
-	}, service, retire), pool.Close, nil
+	}
+	projectAccess := restrictProjects(access)
+	mux := workerapps.Handler(projectAccess, service, retire)
+	if len(config.WorkerPools) != 0 {
+		poolAccess, err := workerapps.PlatformWorkerPoolAccess(config.PlatformURL)
+		if err == nil {
+			err = service.ConfigureDevelopmentPools(namespace, config.WorkerPools)
+		}
+		if err != nil {
+			pool.Close()
+			return nil, nil, err
+		}
+		workerapps.RegisterPoolRoutes(mux, projectAccess, restrictProjects(poolAccess), service)
+	}
+	return mux, pool.Close, nil
 }

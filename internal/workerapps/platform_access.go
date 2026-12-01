@@ -15,6 +15,22 @@ var projectHandle = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // PlatformProjectAccess는 API Platform이 인증한 고정 조직·프로젝트 ID만 사용한다.
 func PlatformProjectAccess(endpoint string) (ProjectAccess, RetirementAccess, error) {
+	base, client, err := platformAccessClient(endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	return platformProjectAccess(base, client), platformRetirementAccess(base, client), nil
+}
+
+func PlatformWorkerPoolAccess(endpoint string) (ProjectAccess, error) {
+	base, client, err := platformAccessClient(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return platformScopeAccess(base, client, "worker-pool-access"), nil
+}
+
+func platformAccessClient(endpoint string) (*url.URL, *http.Client, error) {
 	base, err := url.Parse(endpoint)
 	if err != nil || base.Scheme != "https" || base.Hostname() == "" ||
 		base.User != nil || base.RawQuery != "" || base.Fragment != "" {
@@ -26,10 +42,14 @@ func PlatformProjectAccess(endpoint string) (ProjectAccess, RetirementAccess, er
 			return http.ErrUseLastResponse
 		},
 	}
-	return platformProjectAccess(base, client), platformRetirementAccess(base, client), nil
+	return base, client, nil
 }
 
 func platformProjectAccess(base *url.URL, client *http.Client) ProjectAccess {
+	return platformScopeAccess(base, client, "worker-app-access")
+}
+
+func platformScopeAccess(base *url.URL, client *http.Client, resource string) ProjectAccess {
 	return func(r *http.Request, project string, write bool) (ProjectScope, error) {
 		authorization := r.Header.Get("Authorization")
 		token, ok := strings.CutPrefix(authorization, "Bearer ")
@@ -48,7 +68,7 @@ func platformProjectAccess(base *url.URL, client *http.Client) ProjectAccess {
 		if write {
 			method = http.MethodPost
 		}
-		target := base.JoinPath("api/v0.9/projects", project, "worker-app-access")
+		target := base.JoinPath("api/v0.9/projects", project, resource)
 		request, err := http.NewRequestWithContext(r.Context(), method, target.String(), nil)
 		if err != nil {
 			return ProjectScope{}, err

@@ -33,11 +33,15 @@ type ActiveRevision struct {
 	Generation int64  `json:"generation"`
 	Revision   string `json:"revision"`
 	AppPackage string `json:"appPackage,omitempty"`
+	Profile    *struct {
+		Name string `json:"name"`
+	} `json:"profile,omitempty"`
 }
 
 type DeploymentAttempt struct {
 	Generation int64  `json:"generation"`
 	AppPackage string `json:"appPackage,omitempty"`
+	Profile    string `json:"profile,omitempty"`
 	State      string `json:"state"`
 	Reason     string `json:"reason,omitempty"`
 }
@@ -75,7 +79,11 @@ func (target DevelopmentTarget) ReadDevelopment(ctx context.Context, client dyna
 	if err != nil {
 		return DevelopmentStatus{}, err
 	}
-	attempt := DeploymentAttempt{Generation: worker.GetGeneration(), AppPackage: pkg, State: "queued"}
+	profile, _, err := unstructured.NestedString(worker.Object, "spec", "profile")
+	if err != nil {
+		return DevelopmentStatus{}, err
+	}
+	attempt := DeploymentAttempt{Generation: worker.GetGeneration(), AppPackage: pkg, Profile: profile, State: "queued"}
 	condition := meta.FindStatusCondition(status.Conditions, "Ready")
 	if status.ObservedGeneration == attempt.Generation && condition != nil && condition.ObservedGeneration == attempt.Generation {
 		attempt.AppPackage = status.ObservedAppPackage

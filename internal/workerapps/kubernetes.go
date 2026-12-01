@@ -24,6 +24,25 @@ const appOwnerAnnotation = "workerplatform.imprun.dev/worker-app-owner"
 
 var ErrDeploymentChanged = errors.New("배포 상태가 변경되었습니다. 최신 배포를 조회한 뒤 다시 시도하세요")
 
+func (target DevelopmentTarget) currentProfile(ctx context.Context, client dynamic.Interface, scope ProjectScope, appID string) (string, string, error) {
+	name, owner, err := deploymentIdentity(scope.OrganizationID, scope.ProjectID, appID)
+	if err != nil {
+		return "", "", err
+	}
+	worker, err := client.Resource(workerResource).Namespace(target.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if !ownsDeployment(worker, owner) {
+		return "", "", ErrDeploymentChanged
+	}
+	profile, _, err := unstructured.NestedString(worker.Object, "spec", "profile")
+	return profile, worker.GetAnnotations()[platform.WorkerAppProfilePinAnnotation], err
+}
+
 // SubmitDevelopment는 권한 확인을 마친 프로젝트의 등록 앱을 개발 환경에 제출한다.
 // expectedVersion은 업데이트 전 조회한 HTTPWorker의 resourceVersion이다. 최초 배포에는 빈 값을 사용한다.
 func (target DevelopmentTarget) SubmitDevelopment(
@@ -52,9 +71,13 @@ func (target DevelopmentTarget) SubmitDevelopment(
 		}}
 		desired.SetName(name)
 		desired.SetNamespace(worker.Metadata.Namespace)
-		desired.SetAnnotations(map[string]string{
+		annotations := map[string]string{
 			appOwnerAnnotation: owner, platform.WorkerAppSubmissionPendingAnnotation: "true",
-		})
+		}
+		if target.profilePin != "" {
+			annotations[platform.WorkerAppProfilePinAnnotation] = target.profilePin
+		}
+		desired.SetAnnotations(annotations)
 		current, err = workers.Create(ctx, desired, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
 			current, err = workers.Get(ctx, name, metav1.GetOptions{})
@@ -73,8 +96,8 @@ func (target DevelopmentTarget) SubmitDevelopment(
 	if err != nil {
 		return nil, err
 	}
-	unchanged := reflect.DeepEqual(before, spec)
 	annotations := current.GetAnnotations()
+	unchanged := reflect.DeepEqual(before, spec) && annotations[platform.WorkerAppProfilePinAnnotation] == target.profilePin
 	if unchanged && (!retry || expectedVersion != "" && annotations[platform.DeploymentRetryAnnotation] == expectedVersion) {
 		if annotations[platform.WorkerAppSubmissionPendingAnnotation] == "" {
 			return current, nil
@@ -87,6 +110,11 @@ func (target DevelopmentTarget) SubmitDevelopment(
 			annotations[platform.DeploymentRetryAnnotation] = expectedVersion
 		} else {
 			current.Object["spec"] = spec
+			if target.profilePin == "" {
+				delete(annotations, platform.WorkerAppProfilePinAnnotation)
+			} else {
+				annotations[platform.WorkerAppProfilePinAnnotation] = target.profilePin
+			}
 		}
 	}
 	delete(annotations, platform.WorkerAppSubmissionPendingAnnotation)
