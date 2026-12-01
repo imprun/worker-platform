@@ -87,7 +87,7 @@ func (c *Client) Ready(ctx context.Context, actor *ate.ObjectRef, expectedRevisi
 		if expectedRevision != "" {
 			revisions := response.Header.Values(apppackage.ExecutionRevisionHeader)
 			if len(revisions) != 1 || revisions[0] != expectedRevision {
-				return false, errors.New("ATE Router readiness did not confirm the expected execution revision")
+				return false, apppackage.ErrExecutionRevisionUnconfirmed
 			}
 		}
 		return true, nil

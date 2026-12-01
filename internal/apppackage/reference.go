@@ -23,9 +23,10 @@ const (
 )
 
 var (
-	dnsName        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
-	repositoryName = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`)
-	sha256Digest   = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	ErrExecutionRevisionUnconfirmed = errors.New("ATE Router readiness did not confirm the expected execution revision")
+	dnsName                         = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	repositoryName                  = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`)
+	sha256Digest                    = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 )
 
 type Reference struct {

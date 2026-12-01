@@ -19,6 +19,7 @@ type ATECluster interface {
 	Read(context.Context, ObjectName) (*Route, error)
 	Publish(context.Context, Route, *Route) error
 	CheckWorkerPool(context.Context, WorkerProfile) error
+	CheckPrivateProductionGateway(context.Context, GatewayRef, string) error
 	GatewayProgrammed(context.Context, GatewayRef) (bool, error)
 }
 
@@ -44,6 +45,16 @@ type ATEDeploymentResult struct {
 }
 
 func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (ATEDeploymentResult, error) {
+	pin := w.Spec.ProductionRelease
+	if pin != nil {
+		if d.WorkerOwner == nil {
+			return ATEDeploymentResult{}, errors.New("production releases require a controller-owned HTTPWorker")
+		}
+		p.Spec.WorkerPoolPin = &pin.WorkerPool
+		if err := d.Cluster.CheckPrivateProductionGateway(ctx, w.Spec.Trigger.Gateway, pin.GatewayUID); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+	}
 	plan, err := d.plan(w, p)
 	if err != nil {
 		return ATEDeploymentResult{}, err
@@ -97,6 +108,14 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 	}
 	if d.BeforePublish != nil {
 		if err := d.BeforePublish(ctx); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+	}
+	if pin != nil {
+		if err := d.Cluster.CheckPrivateProductionGateway(ctx, w.Spec.Trigger.Gateway, pin.GatewayUID); err != nil {
+			return ATEDeploymentResult{}, err
+		}
+		if err := d.Cluster.CheckWorkerPool(ctx, p); err != nil {
 			return ATEDeploymentResult{}, err
 		}
 	}
@@ -316,30 +335,32 @@ func checkAssignment(a *ate.WorkerAssignment, p WorkerProfile) error {
 }
 
 func (d ATEDeployment) awaitRoute(ctx context.Context, route Route, gateway GatewayRef) error {
-	err := d.wait(ctx, func() (bool, error) {
-		current, err := d.Cluster.Read(ctx, route.Metadata.ObjectName)
-		if err != nil {
-			return false, err
-		}
-		if current == nil || !route.owns(*current) {
-			return false, errors.New("HTTPRoute disappeared or its ownership changed after publication")
-		}
-		patch, err := routePatch(route, current)
-		if err != nil {
-			return false, err
-		}
-		if len(patch) != 0 {
-			return false, errors.New("HTTPRoute target changed before acceptance")
-		}
-		if !current.acceptedBy(gateway) {
-			return false, nil
-		}
-		return d.Cluster.GatewayProgrammed(ctx, gateway)
-	})
+	err := d.wait(ctx, func() (bool, error) { return d.routeReady(ctx, route, gateway) })
 	if err != nil {
 		return fmt.Errorf("wait for HTTPRoute %s/%s and Gateway programming: %w", route.Metadata.Namespace, route.Metadata.Name, err)
 	}
 	return nil
+}
+
+func (d ATEDeployment) routeReady(ctx context.Context, route Route, gateway GatewayRef) (bool, error) {
+	current, err := d.Cluster.Read(ctx, route.Metadata.ObjectName)
+	if err != nil {
+		return false, err
+	}
+	if current == nil || !route.owns(*current) {
+		return false, errors.New("HTTPRoute disappeared or its ownership changed after publication")
+	}
+	patch, err := routePatch(route, current)
+	if err != nil {
+		return false, err
+	}
+	if len(patch) != 0 {
+		return false, errors.New("HTTPRoute target changed before acceptance")
+	}
+	if !current.acceptedBy(gateway) {
+		return false, nil
+	}
+	return d.Cluster.GatewayProgrammed(ctx, gateway)
 }
 
 func (d ATEDeployment) wait(ctx context.Context, check func() (bool, error)) error {

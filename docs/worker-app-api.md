@@ -101,3 +101,45 @@ Echo 요청과 응답 예시는 다음과 같다.
 - `204`는 소유한 HTTPWorker와 동일 이름의 HTTPRoute가 사라지고 앱이 프로젝트 목록에서 제거된 상태다. 같은 이름으로 등록하면 기존 연결에서 쓰던 ID와 다른 ID를 받는다.
 
 이 요청은 개발 호출 경로와 워커 앱 등록을 제거한다. ATE의 Actor와 ActorTemplate은 기존 런타임 리소스 보존 범위를 따른다. Actor가 제거되면 그 Actor의 로컬 Echo 기록도 함께 사라진다.
+
+## 운영 릴리스 준비
+
+Platform API가 승인한 고정 패키지를 준비하는 서비스용 경로다. Run API를 시작할 때
+`-worker-production-config-file`, `-worker-production-token-file`, `-worker-production-listen`을 모두 지정하면
+별도 HTTPS 리스너에서만 이 경로를 사용할 수 있다. 토큰은 승인 입력을 전달하는 Platform API 서비스
+전용이며 Job 및 개발 앱 리스너에는 이 경로를 등록하지 않는다.
+
+`GET /projects/{projectId}/worker-apps/{appId}/environments/production/target`은 등록된 앱의
+`organizationId`, `projectId`, `appId`, `workerPoolAssignmentId`, `targetRevision`을 반환한다.
+승인할 때 조회한 할당 ID와 대상 리비전을 함께 고정한다. 대상 리비전은 서버의 운영 대상 설정과
+리소스 고정값을 묶은 64자리 소문자 해시다.
+
+`PUT /projects/{projectId}/worker-apps/{appId}/environments/production/releases/{promotionId}`는 고정
+`buildUuid`, `sourceRevision`(64자리 소문자 해시), `package`의 `repository`와 `digest`, 서버가 승인한
+`workerPoolAssignmentId`와 `targetRevision`을 받는다. 새 접수에는 현재 대상 리비전이 필요하다.
+대상 리비전이 바뀌면 `409`로 새 승인을 요구한다. `202`는 PostgreSQL 접수 상태다. 이미 접수된
+승인은 저장된 입력으로 재시도한다. 대상 리비전이 추가되기 전에 접수된 승인도 동일한 기존 입력으로
+재시도할 수 있다. 같은 승인에 다른 앱이나 입력이 들어오면 `409`다. 같은 경로의 `GET`에서
+`preparing`, `ready`, `failed`, `uncertain` 및 사유를 조회한다. 현재 증거가 유효한 `ready` 응답에는
+검증한 `executionRevision`과 내부 `url`이 포함된다.
+
+설정 JSON의 `scope`에 고정 `organizationId`와 `projectId`를 지정한다. `target`은 `namespace`,
+`domain`, `workerPoolAssignmentId`, `profile`, `gateway`, `router`, `pin`으로 구성한다. `pin`에는
+`profile` 및 `workerPool`의 `uid`·`generation`과 `gatewayUid`를 지정한다. 최상위 `tlsCertFile`과
+`tlsKeyFile`로 리스너의 TLS 신원을 설정한다. 운영 네임스페이스는 개발과 달라야 하며, 같은 이름을
+가진 승인 리소스가 교체되면 새 승인으로 준비한다.
+
+활성화 전에 새 HTTPWorker CRD와 컨트롤러를 배포하고 `executionRevisionProof: v1`을 지원하는
+신뢰할 수 있는 런타임 digest를 운영 프로필에 고정한다. 운영 HTTPWorker를 감시하는 컨트롤러와
+사설 Gateway는 해당 운영 네임스페이스에 둔다. Gateway 전용 HTTPS 리스너는 `allowedRoutes`를
+`Same`으로 제한하고 `workerplatform.imprun.dev/private-production: "true"` 라벨과 승인된 UID를
+사용한다. 이 라벨을 붙이기 전에 사설 DNS, ClusterIP 데이터 경로, WSO2와 내부 준비 확인 주체만
+허용하는 네트워크 정책을 확인한다. Run API 서비스 계정에는 운영 HTTPWorker의 조회·생성·갱신,
+해당 프로필·풀·Gateway·HTTPRoute의 조회 권한을 제공한다.
+
+준비 서비스는 접수를 기록하고 고유한 `wpr-…` HTTPWorker를 생성한다. API 응답이 끊겨도 같은
+이름과 소유권·명세를 대조해 기존 UID를 확인하고 DB에 기록한 뒤 컨트롤러 게시를 허용한다.
+소유한 고정 경로, 최신 Gateway 상태, 실제 내부 호출에서 관찰한 실행 리비전과 패키지 digest를
+대조한다. 내부 호출은 런타임에서 거절되는 JSON으로 확인해 앱 코드를 실행하지 않는다.
+운영 릴리스가 남은 앱의 삭제는 차단된다. WSO2 트래픽 전환, 승인 복구 및 운영 릴리스의 정리는
+이후 단계에서 연결한다.

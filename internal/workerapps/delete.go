@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	ErrAppInUse              = errors.New("영향받는 API의 워커 연결을 해제하고 개발 Gateway에 다시 배포하거나 기존 배포를 내리세요")
-	ErrDeletionPending       = errors.New("앱 삭제를 처리 중입니다. 최신 앱 상태를 확인하세요")
-	ErrRetirementUnavailable = errors.New("API Platform의 삭제 예약을 확인할 수 없습니다. 같은 앱에서 다시 시도하세요")
+	ErrAppInUse                  = errors.New("영향받는 API의 워커 연결을 해제하고 개발 Gateway에 다시 배포하거나 기존 배포를 내리세요")
+	ErrProductionReleaseRetained = errors.New("운영 릴리스가 보존된 워커 앱은 삭제할 수 없습니다")
+	ErrDeletionPending           = errors.New("앱 삭제를 처리 중입니다. 최신 앱 상태를 확인하세요")
+	ErrRetirementUnavailable     = errors.New("API Platform의 삭제 예약을 확인할 수 없습니다. 같은 앱에서 다시 시도하세요")
 )
 
 const appDeletionForUpdate = `SELECT deletion_request, deleted_at IS NOT NULL FROM worker_apps
@@ -33,6 +34,15 @@ func (s *Service) Delete(ctx context.Context, scope ProjectScope, id string, aut
 		}
 		if err != nil || removed || requestID != "" {
 			return err
+		}
+		var pinned bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM worker_app_production_releases
+			WHERE organization_id = $1 AND project_id = $2 AND app_id = $3)`,
+			scope.OrganizationID, scope.ProjectID, id).Scan(&pinned); err != nil {
+			return err
+		}
+		if pinned {
+			return ErrProductionReleaseRetained
 		}
 
 		var request [16]byte

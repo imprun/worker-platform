@@ -157,6 +157,7 @@ func scoped(access ProjectAccess, write bool, handle func(http.ResponseWriter, *
 			{ErrDeploymentNotReady, http.StatusConflict},
 			{ErrInvocation, http.StatusBadGateway},
 			{ErrAppInUse, http.StatusConflict},
+			{ErrProductionReleaseRetained, http.StatusConflict},
 			{ErrDeletionPending, http.StatusConflict},
 			{ErrRetirementUnavailable, http.StatusServiceUnavailable},
 		} {
