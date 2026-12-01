@@ -2,6 +2,10 @@
 
 `worker-controller`는 적용된 `HTTPWorker`와 `WorkerProfile`을 감시한다. `HTTPWorker`는 호출 주소와 `spec.appPackage` 또는 `spec.image`를 지정한다. 같은 네임스페이스의 `WorkerProfile`은 Atespace·WorkerPool·CPU·메모리·egress 정책을 지정하며, 패키지 워커에는 `spec.runtimeImage`도 제공한다. 두 CRD의 API 버전은 `workerplatform.imprun.dev/v1alpha3`다. [공통 런타임과 앱 패키지](../examples/echo/README.md#공통-런타임으로-echo-패키지-배포)
 
+`spec.executionRevisionProof: v1`은 패키지 워커의 실행 리비전 확인을 활성화한다. 이 필드를 사용하기 전에 CRD와 컨트롤러를 갱신하고, 해당 기능을 포함한 신뢰된 런타임 이미지의 digest를 `spec.runtimeImage`에 고정한다. 설정을 추가하면 새 ActorTemplate과 Actor를 준비한다. 필드를 생략한 기존 프로필의 리비전과 템플릿은 그대로 사용된다.
+
+컨트롤러는 예상 리비전을 ActorTemplate 환경에 전달하고, ATE Router를 통한 `GET /readyz` 응답에서 일치하는 값 하나를 받은 뒤 경로를 게시한다. 런타임은 `POST /invoke`에도 `X-Imprun-Worker-Execution-Revision`을 내려준다. 이 값은 패키지, 런타임, 풀, 실행 정책을 포함한 실행 계획의 리비전이다. ATE가 할당한 개별 Actor UID와 Job 시도는 별도 식별자를 사용한다.
+
 ```mermaid
 sequenceDiagram
     actor User as 운영자

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/imprun/worker-platform/internal/apppackage"
 	ate "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -73,7 +74,7 @@ func (o Options) Open() (*Client, error) {
 	return &Client{Control: ate.NewControlClient(conn), conn: conn, probe: probe}, nil
 }
 
-func (c *Client) Ready(ctx context.Context, actor *ate.ObjectRef) (bool, error) {
+func (c *Client) Ready(ctx context.Context, actor *ate.ObjectRef, expectedRevision string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	response, err := c.probe.request(ctx, http.MethodGet, "/readyz", actor, nil)
@@ -83,6 +84,12 @@ func (c *Client) Ready(ctx context.Context, actor *ate.ObjectRef) (bool, error) 
 	defer response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
+		if expectedRevision != "" {
+			revisions := response.Header.Values(apppackage.ExecutionRevisionHeader)
+			if len(revisions) != 1 || revisions[0] != expectedRevision {
+				return false, errors.New("ATE Router readiness did not confirm the expected execution revision")
+			}
+		}
 		return true, nil
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return false, nil

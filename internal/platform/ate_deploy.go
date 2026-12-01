@@ -25,7 +25,7 @@ type ATECluster interface {
 type ATEDeployment struct {
 	Control       ate.ControlClient
 	Cluster       ATECluster
-	Ready         func(context.Context, *ate.ObjectRef) (bool, error)
+	Ready         func(ctx context.Context, actor *ate.ObjectRef, expectedRevision string) (bool, error)
 	PollInterval  time.Duration
 	WorkerOwner   *metav1.OwnerReference
 	BeforePublish func(context.Context) error
@@ -71,7 +71,11 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 	if err := d.ensurePolicy(ctx, ref, plan.Policy, actor.GetStatus().GetState()); err != nil {
 		return ATEDeploymentResult{}, err
 	}
-	assignment, err := d.awaitReady(ctx, plan, p, ref, uid)
+	var expectedRevision string
+	if p.Spec.ExecutionRevisionProof != "" {
+		expectedRevision = plan.Revision
+	}
+	assignment, err := d.awaitReady(ctx, plan, p, ref, uid, expectedRevision)
 	if err != nil {
 		return ATEDeploymentResult{}, err
 	}
@@ -81,6 +85,15 @@ func (d ATEDeployment) Deploy(ctx context.Context, w Worker, p WorkerProfile) (A
 	}
 	if currentTemplate.GetMetadata().GetUid() != templateUID || !matchesTemplate(plan.Template, currentTemplate) {
 		return ATEDeploymentResult{}, errors.New("ActorTemplate changed while the Actor was preparing")
+	}
+	if expectedRevision != "" {
+		currentActor, err := d.Control.GetActor(ctx, &ate.GetActorRequest{Actor: ref})
+		if err != nil {
+			return ATEDeploymentResult{}, fmt.Errorf("recheck Actor after confirming execution revision: %w", err)
+		}
+		if currentActor.GetMetadata().GetUid() != uid || !matchesActor(plan.Actor, currentActor) {
+			return ATEDeploymentResult{}, errors.New("Actor identity changed after confirming execution revision")
+		}
 	}
 	if d.BeforePublish != nil {
 		if err := d.BeforePublish(ctx); err != nil {
@@ -248,7 +261,7 @@ func (d ATEDeployment) ensurePolicy(ctx context.Context, ref *ate.ObjectRef, des
 	return nil
 }
 
-func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerProfile, ref *ate.ObjectRef, uid string) (*ate.WorkerAssignment, error) {
+func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerProfile, ref *ate.ObjectRef, uid, expectedRevision string) (*ate.WorkerAssignment, error) {
 	var assignment *ate.WorkerAssignment
 	err := d.wait(ctx, func() (bool, error) {
 		actual, err := d.Control.GetActor(ctx, &ate.GetActorRequest{Actor: ref})
@@ -273,7 +286,7 @@ func (d ATEDeployment) awaitReady(ctx context.Context, plan ATEPlan, p WorkerPro
 			if err := checkAssignment(assignment, p); err != nil {
 				return false, err
 			}
-			return d.Ready(ctx, ref)
+			return d.Ready(ctx, ref, expectedRevision)
 		default:
 			return false, fmt.Errorf("Actor entered %s", state)
 		}

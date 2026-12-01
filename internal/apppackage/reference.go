@@ -11,13 +11,15 @@ import (
 )
 
 const (
-	ReferenceEnv           = "WORKER_APP_PACKAGE"
-	RegistryCAEnv          = "WORKER_APP_REGISTRY_CA_PEM"
-	ManifestType           = "application/vnd.oci.image.manifest.v1+json"
-	ArtifactType           = "application/vnd.imprun.worker-app.v1"
-	LayerType              = "application/vnd.imprun.worker-app.layer.v1.tar+gzip"
-	ContractV1             = "v1"
-	SessionExpiredExitCode = 42
+	ReferenceEnv            = "WORKER_APP_PACKAGE"
+	RegistryCAEnv           = "WORKER_APP_REGISTRY_CA_PEM"
+	ExecutionRevisionEnv    = "WORKER_EXECUTION_REVISION"
+	ExecutionRevisionHeader = "X-Imprun-Worker-Execution-Revision"
+	ManifestType            = "application/vnd.oci.image.manifest.v1+json"
+	ArtifactType            = "application/vnd.imprun.worker-app.v1"
+	LayerType               = "application/vnd.imprun.worker-app.layer.v1.tar+gzip"
+	ContractV1              = "v1"
+	SessionExpiredExitCode  = 42
 )
 
 var (
